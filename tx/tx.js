@@ -27,7 +27,7 @@ const { addPreBodyCheck } = require('../library/server/pre-body');
 const { requestMessage } = require('../library/i18n/i18nsupport');
 const { Library } = require('./library');
 const { OperationContext, ResourceCache, ExpansionCache, ExpansionCacheBudget, debugLog} = require('./operation-context');
-const { LanguageDefinitions } = require('../library/i18n/languages');
+const { LanguageDefinitions, Languages } = require('../library/i18n/languages');
 const { I18nSupport } = require('../library/i18n/i18nsupport');
 const { duplicatesOutcomeAsync } = require('../library/fhir/json-duplicates');
 const { CodeSystemXML } = require('./xml/codesystem-xml');
@@ -60,6 +60,7 @@ const SubsumesWorker = require('./workers/subsumes');
 const { MetadataHandler } = require('./workers/metadata');
 const { BatchValidateWorker } = require('./workers/batch-validate');
 const { CacheControlWorker } = require('./workers/cache-control');
+const { SPECIAL_CODE_SYSTEM_ROLE } = require('./workers/worker');
 const {CapabilityStatementXML} = require("./xml/capabilitystatement-xml");
 const fhirXml = require('../library/fhir/fhir-xml');
 const {TerminologyCapabilitiesXML} = require("./xml/terminologycapabilities-xml");
@@ -79,13 +80,14 @@ const {valueSetFromR5} = require("./xversion/xv-valueset");
 const {terminologyCapabilitiesFromR5} = require("./xversion/xv-terminologyCapabilities");
 const {capabilityStatementFromR5} = require("./xversion/xv-capabiliityStatement");
 const {bundleFromR5} = require("./xversion/xv-bundle");
+const { parameterTypeIssue } = require('./library/parameter-types');
 const {convertResourceToR5} = require("./xversion/xv-resource");
 const ClosureWorker = require("./workers/closure");
 const { ClosureStore } = require("./closure/closure-store");
 const {BundleXML} = require("./xml/bundle-xml");
 const ConceptUsageTracker = require("./usage-tracker");
 const ProblemFinder = require("./problems");
-const { buildOperationOutcome, outcomeFromError } = require('./library/operation-outcome');
+const { buildOperationOutcome, outcomeFromError, Issue } = require('./library/operation-outcome');
 const { Extensions } = require('./library/extensions');
 const txOpenApi = require('./openapi');
 const { SyndicationStore } = require('./syndication/syndication-store');
@@ -339,6 +341,24 @@ class TXModule {
   static DEFAULT_UNCACHED_MAX_BODY_MB = 10;
 
   /**
+   * modules.tx.specialCodeSystems: urls of code systems that, like those the server has providers
+   * for and those of fhir.tx.support, a client may send only with the upload-special-code-systems
+   * role (a version after | is ignored)
+   * @param {Object} config - Module configuration
+   * @returns {Set<string>}
+   */
+  static specialCodeSystems(config) {
+    const list = config.specialCodeSystems;
+    if (list === undefined || list === null) {
+      return new Set();
+    }
+    if (!Array.isArray(list) || list.some(u => typeof u !== 'string' || !u.trim())) {
+      throw new Error(`modules.tx.specialCodeSystems must be a list of code system urls, not ${JSON.stringify(list)}`);
+    }
+    return new Set(list.map(u => u.trim().split('|')[0]));
+  }
+
+  /**
    * Is this a request (to one of this module's endpoints) that sends a body of length bytes with
    * no client side cache, bigger than uncachedMaxBodyMB? Then it is answered, 413 too-costly,
    * and this says so (true). A client with a cache sends each resource once; one without sends
@@ -378,6 +398,50 @@ class TXModule {
     } else {
       req.on('end', answer);
       req.on('error', () => {}); // a client that goes away mid-body: nothing to answer
+      req.resume();
+    }
+    return true;
+  }
+
+  /**
+   * A POST or PUT to a tx endpoint for a client side cache (X-Cache-Id) that this process doesn't
+   * have - lost to a restart, closed, idle too long, or never issued here - is answered at once, as
+   * the operation would answer it once its body was read and parsed (404 cache-id-unknown, saying
+   * which), and its body thrown away unread: what it sends is for a cache that is gone. After a
+   * restart of tx.fhir.org (2026-12), a client sent a 78,000 concept code system to a cache lost
+   * to it, and the server spent 7 s reading it to say so. $cache-control, $closure (which doesn't
+   * use the cache) and a header with more than one cache-id (the operation says that) are left to
+   * the operation
+   * @param {import('express').Request} req
+   * @param {import('express').Response} res
+   * @returns {boolean} whether it was answered
+   */
+  refuseUnknownCache(req, res) {
+    const cacheId = req.get('X-Cache-Id');
+    if (!cacheId || cacheId.includes(',') || (req.method !== 'POST' && req.method !== 'PUT')) {
+      return false;
+    }
+    const fullPath = (req.baseUrl || '') + req.path;
+    const endpoint = (this.endpoints || []).find(e => fullPath.startsWith(e.path + '/'));
+    // ($closure keeps its own tables, and pays no attention to the cache)
+    if (!endpoint || !endpoint.resourceCache || /\/\$(cache-control|closure)$/.test(fullPath) || endpoint.resourceCache.has(cacheId)) {
+      return false;
+    }
+    const { messageId, params } = endpoint.resourceCache.describeMissing(cacheId);
+    const issue = new Issue('error', 'not-found', null, messageId,
+      requestMessage(req.get('Accept-Language'), messageId, params), 'cache-id-unknown', 404);
+    const oo = { resourceType: 'OperationOutcome', issue: [issue.asIssue()] };
+    const length = Number(req.get('Content-Length'));
+    this.log.info(`${req.method} ${req.originalUrl}: 404, cache-id '${cacheId}' ${messageId}, answered before its body` +
+      `${length > 0 ? ` (${(length / (1024 * 1024)).toFixed(1)} MB)` : ''} was read`);
+    // (as refuseUncachedBody: the body is read and thrown away, and the answer goes once it has
+    // all come, so the client - or the cluster launcher - doesn't lose it)
+    const answer = () => res.status(404).type('application/fhir+json').send(JSON.stringify(oo));
+    if (req.complete) {
+      answer();
+    } else {
+      req.on('end', answer);
+      req.on('error', () => {});
       req.resume();
     }
     return true;
@@ -467,9 +531,22 @@ class TXModule {
     // the biggest body a request without a client side cache may send (uncachedMaxBodyMB), refused
     // by its Content-Length before it is read (a body sent without one is checked once it is)
     this.uncachedMaxBody = TXModule.uncachedMaxBodyBytes(config);
+    // who to ask about sending a code system the server supports itself (server.administratorEmail,
+    // which server.js requires to run this module), and the code systems, besides the server's own
+    // providers and fhir.tx.support, that are treated so (TerminologyWorker.refuseSpecialCodeSystem)
+    this.administratorEmail = typeof server.administratorEmail === 'string' && server.administratorEmail ? server.administratorEmail : null;
+    this.specialCodeSystems = TXModule.specialCodeSystems(config);
+    auth.defineRoles('tx', [{
+      role: SPECIAL_CODE_SYSTEM_ROLE, label: 'Send special code systems',
+      description: 'Send, as a tx-resource, a code system that this server supports itself (LOINC, SNOMED CT, ' +
+        'the code systems of fhir.tx.support, modules.tx.specialCodeSystems): only for someone who has convinced the administrator they need to'
+    }], { title: 'Terminology' });
     if (this.uncachedMaxBody < Infinity) {
       addPreBodyCheck((req, res) => this.refuseUncachedBody(req, res, Number(req.get('Content-Length'))));
     }
+    // a request for a cache this process doesn't have (lost to a restart, say) is answered before
+    // its body is read and parsed: the resources sent with it are for a cache that is gone
+    addPreBodyCheck((req, res) => this.refuseUnknownCache(req, res));
     this.log.info(`A request with no client side cache may send a body of at most ${this.uncachedMaxBody === Infinity ? 'any size' : (this.uncachedMaxBody / (1024 * 1024)) + ' MB'} (uncachedMaxBodyMB)`);
     this.usageTracker = new ConceptUsageTracker(this.limits.usageTrackerMaxCodes, this.limits.usageTrackerMaxCodeLength);
     // what providers remember on the filters of the packages' value sets (library/filter-memo.js)
@@ -609,7 +686,7 @@ class TXModule {
       this.library.packageCachesReadOnly = config.clusterRole === 'tx-worker';
       // the master refreshes the IANA media types registry; a worker reads its copy
       this.library.mimeTypesReadOnly = config.clusterRole === 'tx-worker';
-      // the LOINC, RxNorm, NDC, UNII, CPT and OMOP databases are the master's; a worker opens
+      // the LOINC, NDC, UNII, CPT and OMOP databases are the master's; a worker opens
       // them read-only
       this.library.terminologyDatabasesReadOnly = config.clusterRole === 'tx-worker';
       this.library.oclCluster = config.clusterRole === 'master' ? 'leader' : 'follower';
@@ -836,14 +913,19 @@ class TXModule {
       // Normalise the cache-id from the X-Cache-Id header onto the operation
       // context once, here, so every worker honours a front-loaded cache no
       // matter how it later assembles its Parameters (some use buildParameters,
-      // others read req.body / query directly). An explicit cache-id parameter
-      // on the request still wins (see setupAdditionalResources).
+      // others read req.body / query directly). The cache-id parameter is
+      // withdrawn: a request with one is refused (parameter-types.js).
       opContext.cacheId = req.get('X-Cache-Id') || null;
       // named in the message if the operation runs out of time
       opContext.operationName = OperationContext.operationNameFor(req.path);
       // a request another server sent on while resolving a code system through the ecosystem
       // isn't resolved through the ecosystem again (see EcosystemResolver)
       opContext.ecosystemForwarded = !!req.get(FORWARDED_HEADER);
+      // sending a code system the server supports itself (TerminologyWorker.refuseSpecialCodeSystem):
+      // who is asking is looked up only if the request sends one
+      opContext.specialCodeSystems = this.specialCodeSystems;
+      opContext.administratorEmail = this.administratorEmail;
+      opContext.mayUploadSpecialCheck = () => auth.principal(req).then(p => !!p && p.has('tx', SPECIAL_CODE_SYSTEM_ROLE));
 
       // Attach everything to request
       req.txProvider = endpointInfo.provider;
@@ -1025,6 +1107,26 @@ class TXModule {
     // CORS layer and produces duplicate, conflicting headers that browsers
     // reject.
 
+    // The query's values (all strings) against the kinds of the parameters the operations know
+    // (parameter-types.js): count=two is a 400 here, for every operation
+    router.use((req, res, next) => {
+      if (req.query && Object.keys(req.query).length > 0) {
+        const parameter = [];
+        for (const [name, value] of Object.entries(req.query)) {
+          for (const v of (Array.isArray(value) ? value : [value])) {
+            if (typeof v === 'string') {
+              parameter.push({ name, valueString: v });
+            }
+          }
+        }
+        const issue = parameterTypeIssue({ resourceType: 'Parameters', parameter }, this.i18n, this.requestLanguages(req));
+        if (issue) {
+          return res.status(400).json(outcomeFromError(issue));
+        }
+      }
+      next();
+    });
+
     // JSON body parsing - accept both application/json and application/fhir+json
     // Handle body that may already be read as a Buffer by app-level middleware
     router.use((req, res, next) => {
@@ -1045,6 +1147,14 @@ class TXModule {
         } catch (e) {
           return res.status(e.statusCode || 400).json(outcomeFromError(e));
         }
+        // the parameters' values are what they say they are, and what the parameter needs
+        // (parameter-types.js): not a crash later, or an answer that echoes invalid content
+        if (req.body && req.body.resourceType === 'Parameters') {
+          const issue = parameterTypeIssue(req.body, this.i18n, this.requestLanguages(req));
+          if (issue) {
+            return res.status(400).json(outcomeFromError(issue));
+          }
+        }
         next();
       };
 
@@ -1052,6 +1162,12 @@ class TXModule {
       if (req.bodyTooLarge) {
         return res.status(413).json(buildOperationOutcome('error', 'too-costly',
           `The request body is bigger than this server accepts (${req.bodyTooLarge.limit} bytes)`));
+      }
+
+      // Malformed JSON rejected by the app-level JSON body parser (see below)
+      if (req.bodyParseError) {
+        return res.status(400).json(outcomeFromError(new Issue('error', 'invalid', null, 'INVALID_JSON',
+          this.i18n.translate('INVALID_JSON', req.txOpContext.langs, [req.bodyParseError.message]), 'invalid-data', 400)));
       }
 
       // Only process POST/PUT
@@ -1084,8 +1200,8 @@ class TXModule {
               req.body = JSON.parse(text);
             }
           } catch (e) {
-            this.log.error(`JSON parse error: ${e.message}`);
-            return res.status(400).json(buildOperationOutcome('error', 'invalid', `Invalid JSON: ${e.message}`));
+            return res.status(400).json(outcomeFromError(new Issue('error', 'invalid', null, 'INVALID_JSON',
+              this.i18n.translate('INVALID_JSON', req.txOpContext.langs, [e.message]), 'invalid-data', 400)));
           }
         }
 
@@ -1152,15 +1268,19 @@ class TXModule {
       next();
     });
 
-    // A body over the size limit is refused by the body parsers, which run before this
-    // router, and Express would answer with its HTML error page. Note it and carry on, so
-    // the router answers with an OperationOutcome, in the format the client asked for
+    // A body over the size limit or with invalid JSON is refused by the body parsers, which
+    // run before this router, and Express would answer with its HTML error page. Note it and
+    // carry on, so the router answers with an OperationOutcome, in the format the client asked for
     app.use(endpointPath, (err, req, res, next) => {
-      if (err.type !== 'entity.too.large') {
-        return next(err);
+      if (err.type === 'entity.too.large') {
+        req.bodyTooLarge = err;
+        return next();
       }
-      req.bodyTooLarge = err;
-      next();
+      if (err.type === 'entity.parse.failed') {
+        req.bodyParseError = err;
+        return next();
+      }
+      return next(err);
     });
 
     // Register the router with the app
@@ -1295,16 +1415,11 @@ class TXModule {
       }
     });
 
-    // CodeSystem/$batch-validate-code (GET and POST)
-    router.get('/CodeSystem/\\$batch-validate-code', async (req, res) => {
-      const start = Date.now();
-      try {
-        let worker = new BatchValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
-        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
-        await worker.handleCodeSystem(req, res);
-      } finally {
-        this.countRequest(endpointPath, '$batch', Date.now() - start, req);
-      }
+    // CodeSystem/$batch-validate-code (POST only; GET returns 405)
+    router.get('/CodeSystem/\\$batch-validate-code', (req, res) => {
+      res.setHeader('Allow', 'POST');
+      return res.status(405).json(this.operationOutcome('error', 'not-supported',
+        `Method ${req.method} is not supported`, 'not-supported'));
     });
     router.post('/CodeSystem/\\$batch-validate-code', async (req, res) => {
       const start = Date.now();
@@ -1358,16 +1473,11 @@ class TXModule {
       }
     });
 
-    // ValueSet/$batch-validate-code (GET and POST)
-    router.get('/ValueSet/\\$batch-validate-code', async (req, res) => {
-      const start = Date.now();
-      try {
-        let worker = new BatchValidateWorker(req.txOpContext, this.log, req.txProvider, this.languages, this.i18n);
-        worker.conceptMapValueSetMatching = this.config.conceptMapValueSetMatching === true;
-        await worker.handleValueSet(req, res);
-      } finally {
-        this.countRequest(endpointPath, '$batch', Date.now() - start, req);
-      }
+    // ValueSet/$batch-validate-code (POST only; GET returns 405)
+    router.get('/ValueSet/\\$batch-validate-code', (req, res) => {
+      res.setHeader('Allow', 'POST');
+      return res.status(405).json(this.operationOutcome('error', 'not-supported',
+        `Method ${req.method} is not supported`, 'not-supported'));
     });
     router.post('/ValueSet/\\$batch-validate-code', async (req, res) => {
       const start = Date.now();
@@ -1667,6 +1777,15 @@ class TXModule {
       router.all(`/${resourceType}/:id`, (req, res, next) => {
         const start = Date.now();
         try {
+          if (req.params.id === '$batch-validate-code' && (resourceType === 'CodeSystem' || resourceType === 'ValueSet')) {
+            res.setHeader('Allow', 'POST');
+            return res.status(405).json(this.operationOutcome(
+              'error',
+              'not-supported',
+              `Method ${req.method} is not supported`,
+              'not-supported'
+            ));
+          }
           // /ConceptMap/$closure etc: an operation this server doesn't have at this
           // level, not a resource that refuses the method
           if (req.params.id.startsWith('$')) {
@@ -2147,6 +2266,18 @@ class TXModule {
     };
   }
 
+  /**
+   * The languages a request asks for its messages in (Accept-Language), or the default
+   */
+  requestLanguages(req) {
+    const header = req && req.headers ? req.headers['accept-language'] : null;
+    try {
+      return Languages.fromAcceptLanguage(header, this.languages, true, true);
+    } catch (e) {
+      return Languages.fromAcceptLanguage(null, this.languages, true, true);
+    }
+  }
+
   async shutdown() {
     this.log.info('Shutting down TX module');
     for (const timer of this.timers) {
@@ -2515,7 +2646,7 @@ class TXModule {
   }
 
   transformResourceForVersion(data, fhirVersion) {
-    if (fhirVersion == "5.0" || !data.resourceType) {
+    if (!data.resourceType) {
       return data;
     }
     switch (data.resourceType) {

@@ -87,7 +87,7 @@ describe('master and two tx-workers behind cluster.js', () => {
     fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
       hostName: 'cluster-test',
       logging: { console: false },
-      server: { port: FRONT, cluster: { workers: 2, internalPort: MASTER } },
+      server: { port: FRONT, administratorEmail: 'fhirsmith@healthintersections.com.au', cluster: { workers: 2, internalPort: MASTER } },
       modules: {
         vcl: { enabled: true },
         tx: {
@@ -294,7 +294,7 @@ describe('master and two tx-workers behind cluster.js', () => {
   });
 
   test('the master\'s statistics database counts every process\'s requests, once each', () => {
-    const Database = require('better-sqlite3');
+    const Database = require('../../library/sql/better-sqlite3');
     const db = new Database(path.join(dir, 'databases', 'stats.db'), { readonly: true });
     try {
       const row = db.prepare("SELECT SUM(count_delta) AS n FROM request_counts WHERE module = 'tx' AND operation = '$lookup'").get();

@@ -116,8 +116,13 @@ const validatorSpec = obj({
 
 const rateLimitWindow = obj({ windowMinutes: positive(), max: count() });
 
+// an email address (server.administratorEmail), as server.js checks it
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 const SERVER = obj({
   port: port(),
+  // who to ask (the tx module names it when it refuses a special code system): required to run tx
+  administratorEmail: str({ pattern: EMAIL, patternText: 'an email address' }),
   cors: any(), // handed to the cors package as is
   maxBodyMB: positive(),
   webBase: str(),
@@ -164,7 +169,7 @@ const SERVER = obj({
 
 // the modules' panels on the home page (server.js, modulePanels): homePage.order and
 // homePage.modules name them so
-const HOME_MODULES = ['packages', 'keys', 'xig', 'shl', 'vcl', 'registry', 'publisher', 'ext-tracker', 'testing', 'tester', 'ips', 'rest', 'folder', 'tx'];
+const HOME_MODULES = ['packages', 'keys', 'xig', 'shl', 'vcl', 'registry', 'publisher', 'ext-tracker', 'testing', 'tester', 'ips', 'rest', 'tracker', 'folder', 'tx'];
 const HOME_PANEL = obj({ title: str({ nonEmpty: true }), description: str({ nonEmpty: true }), hide: bool() });
 
 const TOP = obj({
@@ -217,6 +222,8 @@ const TOP = obj({
     rsaBits: int({ values: [2048, 3072, 4096] })
   }),
   accessibility: obj({ checkPanel: bool() }),
+  // posting this server's existence to the server tracker (library/server/tracker-post.js)
+  tracker: obj({ post: bool(), url: url() }),
   logging: obj({
     level: str({ values: LOG_LEVELS }),
     console: bool(),
@@ -336,6 +343,8 @@ const MODULES = {
     cacheResendMaxConcepts: count(),
     cacheResendPrimary: bool(),
     uncachedMaxBodyMB: num({ min: 0 }),
+    // more code systems that a client may send only with the upload-special-code-systems role
+    specialCodeSystems: arr(str({ nonEmpty: true })),
     usageTrackerMaxCodes: count(),
     usageTrackerMaxCodeLength: count(),
     languageTagCacheSize: count(),
@@ -406,6 +415,8 @@ const MODULES = {
     enabled: bool(),
     folders: arr(obj({ name: str({ nonEmpty: true }), folder: str({ nonEmpty: true, required: true }), url: str({ required: true }), enabled: bool() }))
   }),
+  // the server tracker's receiving end (tracker/readme.md)
+  tracker: obj({ enabled: bool(), file: str({ nonEmpty: true }), keepHours: positive(), maxServers: int({ min: 1 }), postsPerHour: count() }),
   'ext-tracker': obj({ enabled: bool(), database: str({ nonEmpty: true }), url: str({ nonEmpty: true }), token: str(), connections: int({ min: 1 }) }),
   testing: obj({
     enabled: bool(),
@@ -877,8 +888,13 @@ function checkFile(file, where, report, what) {
   return true;
 }
 
-const SOURCE_TYPES = ['internal', 'ucum', 'loinc', 'rxnorm', 'ndc', 'unii', 'snomed', 'cpt', 'omop', 'icd11',
-  'snomed-v2', 'loinc-v2', 'rxnorm-v2', 'npm', 'npm/cs', 'url', 'url/cs', 'ocl', 'folder', 'file'];
+// source types that are gone, and what to use instead
+const RETIRED_SOURCE_TYPES = {
+  rxnorm: 'is no longer a source type: RxNorm is served from a sqlite-v2 file - import the release with tx-import rxnorm-v2, and load it with rxnorm-v2:<file> (tx/importers/readme.md)'
+};
+const SOURCE_TYPES = ['internal', 'ucum', 'loinc', 'ndc', 'unii', 'snomed', 'cpt', 'omop', 'icd11',
+  'sqlite-v2', 'snomed-v2', 'loinc-v2', 'rxnorm-v2', 'ndc-v2', 'unii-v2', 'cpt-v2',
+  'npm', 'npm/cs', 'url', 'url/cs', 'ocl', 'folder', 'file'];
 
 /**
  * The tx library yml: it parses, has a base url, and its sources are type[!]:details[=prefix]
@@ -919,6 +935,10 @@ function checkLibrary(file, where, report) {
     }
     const type = source.substring(0, colon).replace(/!$/, '');
     let details = source.substring(colon + 1);
+    if (RETIRED_SOURCE_TYPES[type]) {
+      report.error(here, `'${type}' ${RETIRED_SOURCE_TYPES[type]}`);
+      continue;
+    }
     if (!SOURCE_TYPES.includes(type)) {
       report.error(here, `'${type}' is not a source type (${SOURCE_TYPES.join(', ')})`);
       continue;
@@ -1021,11 +1041,11 @@ function checkEnvironment(report) {
   if (m && major < Number(m[1])) {
     report.error('environment', `Node.js ${process.version} is too old: FHIRsmith needs ${want}`);
   }
-  for (const mod of ['better-sqlite3', 'sqlite3']) {
+  for (const mod of ['node:sqlite', 'bcrypt']) {
     try {
       require(mod);
     } catch (error) {
-      report.error('environment', `the native module ${mod} doesn't load (${error.code || error.message}): run npm install (or npm rebuild) with this Node.js`);
+      report.error('environment', `required module ${mod} doesn't load (${error.code || error.message}): check your Node.js version or reinstall dependencies`);
     }
   }
   try {
@@ -1114,6 +1134,10 @@ function checkParsedConfig(config, options = {}) {
       }
     }
     report.note('modules', enabled.length ? `enabled: ${enabled.join(', ')}` : 'none enabled');
+    if (enabled.includes('tx') && !(config.server && typeof config.server.administratorEmail === 'string' && config.server.administratorEmail)) {
+      report.error('server.administratorEmail', 'is needed to run the tx module: the address of the server\'s administrator, whom a client ' +
+        'refused for sending a code system the server supports itself is told to ask');
+    }
   }
   if (isObject(config.dailyReport) && config.dailyReport.enabled && !isObject(config.email)) {
     report.warn('dailyReport', 'is enabled, but there is no "email" block: nothing will be sent');

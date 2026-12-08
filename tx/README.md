@@ -70,6 +70,7 @@ Add the `tx` section to your `config.json`:
 | `cacheResendMaxConcepts`        | integer | No       | Concepts a resource a client side cache holds may have for the client to send it again for that cache, as a `tx-resource` (the same type, url and version). Default: 20000. A request that sends again one with more is refused, 422 too-costly (message id `CACHE_RESOURCE_RESENT`), and the cache is kept: a client that keeps track of what it has sent (fhir-core does) has no need to, and one that doesn't was sending the same 12-40 MB with request after request. Only `tx-resource` is checked, unless `cacheResendPrimary` is set. 0 = no limit |
 | `cacheResendPrimary`            | boolean | No       | Whether `cacheResendMaxConcepts` applies to the operation's own `valueSet` or `codeSystem` too (the cache keeps those, as well as the `tx-resource`s). Default: false: fhir-core before 7.0.9 sends the value set of an `$expand` again every time; from 7.0.9 it sends it by url once the cache has it, as it always has for `$validate-code` |
 | `uncachedMaxBodyMB`             | number  | No       | The biggest body (in MB) a POST or PUT with no client side cache may send: one without an `X-Cache-Id` header (fhir-core has sent it since 6.9.11; older versions, which name their cache in the body, count as having none). Default: 10. A bigger one is refused, 413 too-costly (message id `UPLOAD_NEEDS_CACHE`), by its `Content-Length` before any of it is read (one sent without a length is measured once read, before it is parsed). `$cache-control`, which starts a cache, isn't limited. A client with a cache sends each resource once; one without was sending the same 12 MB value set every two seconds. 0 = no limit |
+| `specialCodeSystems`           | array   | No       | Urls of more code systems that, like those this server supports itself, a client may send only with the `upload-special-code-systems` role (see *Code systems the server supports itself*, below). A version after `\|` is ignored |
 | `usageTrackerMaxCodes`          | integer | No       | Distinct codes the usage tracker (`usage-count` expansion property) keeps, when it is on (it is off for now: nothing uses the counts yet, and `usage-count` is 0). Default: 1000000, 2x the about 500,000 codes the value sets of a full library list. Codes beyond it aren't counted (no error); codes already tracked still are. 0 = no limit |
 | `usageTrackerMaxCodeLength`     | integer | No       | Longest code, in characters, the usage tracker keeps. Default: 100, 2.5x the longest code those value sets list (40). Longer codes aren't counted (no error). 0 = no limit |
 | `filterMemoMaxConcepts`         | integer | No       | Concepts the filter results remembered on package value sets may hold between them (one result for each filter, for each code system version, and language for a SNOMED CT display regex, it was resolved against: the ECL, or the concepts a full scan found). The least recently used are dropped to stay under it; one bigger than it isn't kept. About 8 bytes a concept. Default: 10000000 (about 80 MB). 0 = no limit. On the value sets a client cache holds, the results count as concepts the cache holds (`cacheMaxConcepts`, `cacheMaxTotalConcepts`), and go with it |
@@ -181,6 +182,30 @@ cluster mode every worker keeps its own.
 The `x-too-costly-threshold` request header sets the `externalLimit` for that request, for any client. It is there so test cases can ask for a lower limit: it can't be more than the `internalLimit` (a bigger value is cut down to it), and a value that isn't a positive whole number is ignored, so there is always a limit.
 
 The largest request body the server accepts is a server setting, `server.maxBodyMB` (see the main README); a tx endpoint answers a bigger one with a 413 OperationOutcome (too-costly). A request with no client side cache may send less: `uncachedMaxBodyMB` (10 MB).
+
+### Code systems the server supports itself
+
+A client may not send, as a `tx-resource` (or as the operation's `codeSystem`, or into a client
+side cache), a code system this server supports itself:
+
+* one it has a provider of its own for - LOINC, SNOMED CT, UCUM, NDC, CPT, ICD-11, OMOP, and the
+  `internal:` ones (languages, countries, currencies...): any of `tx/cs/` but the ordinary
+  CodeSystem resources
+* one from the `fhir.tx.support` package (ICD-10-CM, ISO 11073, CVX...)
+* one listed in `specialCodeSystems`
+
+unless it is logged in (a session, or an API token) as a user with the tx role
+`upload-special-code-systems`, which an administrator gives on `/auth/admin/users` (an
+administrator has it too). Anyone else is refused, 403 forbidden (message id
+`TX_SPECIAL_CODE_SYSTEM_SENT`): leave the code system out, and the server uses its own; if you
+believe you need to send it, ask the server's administrator, whose address
+(`server.administratorEmail`, which the tx module needs to run) the message gives. Clients were
+sending their own copies - all of LOINC (170,000 concepts) from a national package, the ISO
+11073 code system with every new cache - which then took the place of the server's, and cost
+seconds to read (tx.fhir.org, 2026-12).
+
+The IG Publisher sends a token for tx.fhir.org only when it is building an IG listed in the IG
+registry's `igs-with-special-codesystems.json`.
 
 ### Endpoint Configuration
 
@@ -336,7 +361,7 @@ from the IG). One store serves all the endpoints.
 |--------|-------|------|----------|
 | `npm:` / `url:` packages, and each endpoint's core package | the package | `https://npm.fhir.org/web/{id}-{version}.tgz` (a `url:` source: its url) | `FHIR_Package` |
 | `file:` / `folder:` | each resource that has a version | a copy in the store | `FHIR_CodeSystem` / `FHIR_ValueSet` / `FHIR_ConceptMap` |
-| `snomed`, `loinc`, `rxnorm`, `ndc`, `unii`, `omop`, `icd11`, `cpt` (fragment only) | the file | `base.url` + file name | `SNOMED_CACHE`, `LOINC_DB` ... in `http://healthintersections.com.au/syndication/fhirsmith/1.0.0` |
+| `snomed`, `loinc`, `ndc`, `unii`, `omop`, `icd11`, `cpt` (fragment only), and the sqlite-v2 files (`sqlite-v2`, `snomed-v2`, `loinc-v2`, `rxnorm-v2`, `ndc-v2`, `unii-v2`, `cpt-v2` (fragment only)) | the file | `base.url` + file name | `SNOMED_CACHE`, `LOINC_DB` ... (`TX_TERMINOLOGY_DB` for a sqlite-v2 file) in `http://healthintersections.com.au/syndication/fhirsmith/1.0.0` |
 
 Not syndicated: `internal:` sources (including VSAC), OCL, `#current`/build packages, resources
 without a version, the full CPT database, and binaries that are not published at `base.url`
@@ -573,16 +598,6 @@ before, for the whole filter text in the display, and the server says so once at
 up to date, while no server has it open, with `tx-import loinc upgrade-text-index -d <file>` (no new
 import needed).
 
-#### `rxnorm` - RxNorm
-
-Loads RxNorm drug terminology from a SQLite database file.
-
-```yaml
-- rxnorm:rxnorm_02032025-a.db
-```
-
-The file is built by importing RxNorm (see [documentation](importers/readme.md))
-
 #### `ndc` - NDC (National Drug Code)
 
 Loads NDC codes from a SQLite database file.
@@ -633,18 +648,26 @@ How the cache files are loaded is a deployment choice, so it is set in `config.j
 tx module's `snomed` block), not here - see [Loading SNOMED CT](#loading-snomed-ct).
 
 
-#### `snomed-v2`, `loinc-v2`, `rxnorm-v2` - SNOMED CT, LOINC and RxNorm from sqlite-v2 files
+#### `sqlite-v2`, `snomed-v2`, `loinc-v2`, `rxnorm-v2`, `ndc-v2`, `unii-v2`, `cpt-v2` - code systems from sqlite-v2 files
 
-Serve one release of SNOMED CT, LOINC or RxNorm from a sqlite-v2 terminology file instead of the
-`snomed`, `loinc` or `rxnorm` file of the same release; each line is chosen on its own, and `!`
-works as on the other types. The format, the importers that build the files (from the release, or
-from the `.cache` / `.db` a server already has) and the known differences from the built-in
-providers are in [sqlite-v2/README.md](sqlite-v2/README.md).
+Serve one release of a code system from a sqlite-v2 terminology file: `sqlite-v2:` takes a file
+of any code system (SNOMED CT, LOINC, RxNorm, UNII, NDC, OMOP, CPT, ICD-11: the file names its
+system); `snomed-v2:`, `loinc-v2:`, `rxnorm-v2:`, `ndc-v2:`, `unii-v2:` and `cpt-v2:` also check
+that the file holds that system, and serve it instead of the classic file of the same release.
+RxNorm is only served this way: there is no `rxnorm` type any more (its provider and importer were
+removed once `rxnorm-v2` was live). Each line is chosen on its own, and `!` works as on the other
+types. The format, the importers that build the files
+(from the release, or from the `.cache` / `.db` a server already has) and the known differences
+from the built-in providers are in [sqlite-v2/README.md](sqlite-v2/README.md).
 
 ```yaml
 - loinc-v2!:loinc-2.83.db
 - snomed-v2!:sct-intl-20260701.db
 - rxnorm-v2:rxnorm-03022026.db
+- ndc-v2:ndc-20261117.db
+- unii-v2:unii-2024-06-22.db
+- cpt-v2:cpt-2023-fragment.db
+- sqlite-v2:omop-20240716.db
 ```
 
 #### `cpt` - CPT (Current Procedural Terminology)
@@ -804,7 +827,7 @@ sources:
   
   # Clinical terminologies
   - loinc:loinc-2.81-b.db
-  - rxnorm:rxnorm_02032025-a.db
+  - rxnorm-v2:rxnorm-03022026.db
   - snomed!:sct_intl_20250201.cache
   - snomed:sct_us_20250901.cache
   
@@ -912,10 +935,11 @@ LOINC, RxNorm, ICD-11, code systems from packages, and the supplements in use
   code system or a supplement in use has text in, else the code system's own, compared at the primary
   language subtag.
 
-The code systems held in a database (LOINC, RxNorm, ICD-11) answer from a text index in it that holds
+The code systems held in a database (LOINC, ICD-11) answer from a text index in it that holds
 each name's words and stems, made by FHIRsmith, so SQLite only looks them up; the importers build it,
 and each has a way to build it in an existing database without importing again (see
-[the importers](importers/readme.md)).
+[the importers](importers/readme.md)). A sqlite-v2 file (RxNorm, and SNOMED CT or LOINC served that
+way) has its word index built by its importer.
 
 The code systems and supplements defined as resources that the server loads as it starts (from
 packages and folders) answer from the **text index store**, a SQLite database of the same kind in

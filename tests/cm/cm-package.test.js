@@ -354,13 +354,15 @@ describe('PackageConceptMapProvider', () => {
   describe('incomplete cache', () => {
     // a cache whose population was cut short (process killed part way through) has no
     // complete marker, and must be rebuilt rather than trusted with what it holds
-    const sqlite3 = require('sqlite3');
-    const exec = (dbPath, sql) => new Promise((resolve, reject) => {
-      const db = new sqlite3.Database(dbPath, (err) => {
-        if (err) { reject(err); return; }
-        db.exec(sql, (err) => db.close(() => err ? reject(err) : resolve()));
-      });
-    });
+    const { SqliteDatabase } = require('../../library/sql/node-sqlite');
+    const exec = (dbPath, sql) => {
+      const db = new SqliteDatabase(dbPath);
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+    };
 
     test('a finished cache is marked complete', async () => {
       expect(await provider.database.isComplete()).toBe(true);
@@ -377,6 +379,29 @@ describe('PackageConceptMapProvider', () => {
       await again.initialize();
       expect(again.getMapSize()).toBe(fullSize);
       expect(await again.database.isComplete()).toBe(true);
+      await again.close?.();
+    });
+
+    // a server upgraded in place: a cache made by the old code (another version of what it
+    // holds, or none - one from before there were versions) is rebuilt, not served
+    const { PACKAGE_CACHE_VERSION } = require('../../tx/library/package-cache-version');
+    test.each([
+      ['an earlier version', `UPDATE cache_status SET value = '0' WHERE key = 'cache-version'`],
+      ['no version', `DELETE FROM cache_status WHERE key = 'cache-version'`]
+    ])('a complete cache with %s is rebuilt', async (_label, sql) => {
+      const fullSize = provider.getMapSize();
+      const dbPath = provider.dbPath;
+      await provider.close?.();
+      // what the old code made: here, half of it
+      await exec(dbPath, `DELETE FROM conceptmaps WHERE rowid % 2 = 0; ${sql};`);
+      const probe = new PackageConceptMapProvider(new PackageContentLoader(path.join(packageCacheDir, packagePath)));
+      expect(await probe.database.isComplete()).toBe(true);
+      expect(await probe.database.isComplete(PACKAGE_CACHE_VERSION)).toBe(false);
+
+      const again = new PackageConceptMapProvider(new PackageContentLoader(path.join(packageCacheDir, packagePath)));
+      await again.initialize();
+      expect(again.getMapSize()).toBe(fullSize);
+      expect(await again.database.isComplete(PACKAGE_CACHE_VERSION)).toBe(true);
       await again.close?.();
     });
   });

@@ -14,9 +14,9 @@
  *
  * Parsing follows the grammar, with the lexer taking the longest match (so A-B is one code), and
  * these differences:
- * - a URI doesn't contain ';', ',' or '^' (the grammar's character set has them, so that
- *   ^http://a/vs1;^http://a/vs2 would be one URI)
- * - a version (uri|version) ends at '|', '(', ')', ';', ',' or white space (the grammar's
+ * - a URI doesn't contain ';', ',', '^', '{' or '}' (the grammar's character set has them, so that
+ *   ^http://a/vs1;^http://a/vs2 would be one URI, and {p^http://a/vs} would swallow its brace)
+ * - a version (uri|version) ends at '|', '(', ')', '{', '}', ';', ',' or white space (the grammar's
  *   ~[|()]* would run on to the end of ^vs|1;^vs2)
  * Newlines are not allowed (white space is spaces and tabs), and a quoted value escapes only " and \.
  *
@@ -119,10 +119,10 @@ class Token {
 const SCODE_START = /[a-zA-Z0-9]/;
 const SCODE_CHAR = /[-_a-zA-Z0-9]/;
 const SCHEME_CHAR = /[a-zA-Z]/;
-// the grammar's URI characters, but ';', ',' and '^' (see above)
-const URI_CHAR = /[a-zA-Z0-9?=:&_%+\-.@#$!{}/]/;
-// a version runs to '|', '(', ')', ';', ',' or white space
-const VERSION_CHAR = /[^|();,\s]/;
+// the grammar's URI characters, but ';', ',', '^', '{' and '}' (see above)
+const URI_CHAR = /[a-zA-Z0-9?=:&_%+\-.@#$!/]/;
+// a version runs to '|', '(', ')', '{', '}', ';', ',' or white space
+const VERSION_CHAR = /[^|(){};,\s]/;
 
 class VCLLexer {
   constructor(input) {
@@ -246,7 +246,9 @@ class VCLLexer {
         }
         tokens.push(new Token(TokenType.SCODE, this.input.substring(startPos, this.pos), startPos));
       } else {
-        throw new VCLParseException(`Unexpected character: ${ch}`, startPos);
+        const cp = this.input.codePointAt(startPos);
+        const disp = (cp !== undefined ? String.fromCodePoint(cp) : ch).toWellFormed();
+        throw new VCLParseException(`Unexpected character: ${disp}`, startPos);
       }
     }
     tokens.push(new Token(TokenType.EOF, '', this.pos));
@@ -440,6 +442,10 @@ class VCLParserClass {
         if (this.current().type !== TokenType.QUOTED_VALUE) {
           throw new VCLParseException('A regex must be a quoted value', this.current().position);
         }
+        if (this.current().value === '') {
+          // as for a quoted code or value (parseCode): the filter would have no value
+          throw new VCLParseException("A regex can't be empty", this.current().position);
+        }
         value = { str: this.consume(TokenType.QUOTED_VALUE).value };
         break;
       case TokenType.IN:
@@ -516,6 +522,11 @@ class VCLParserClass {
 
   parseCode() {
     const tok = this.current();
+    if (tok.type === TokenType.QUOTED_VALUE && tok.value === '') {
+      // a code, a property or a value can't be empty: the compose would have a concept with no code, or a filter
+      // with no property or value
+      throw new VCLParseException('A quoted code or value can\'t be empty', tok.position);
+    }
     if (tok.type === TokenType.SCODE || tok.type === TokenType.QUOTED_VALUE) {
       this.pos++;
       return tok.value;
@@ -532,7 +543,7 @@ class VCLParserClass {
         throw new VCLParseException(`Expected EOF but got ${this.current().type}`, this.current().position);
       }
       const valueSet = this.createValueSet();
-      const compose = toCompose(tree);
+      const compose = toCompose(tree, this.defaultSystem);
       valueSet.compose.include = compose.include;
       valueSet.compose.exclude = compose.exclude;
       return cleanupEmptyArrays(valueSet);
@@ -549,18 +560,77 @@ class VCLParserClass {
 
 const NO_SCOPE = { system: '', version: '' };
 
-/** the compose: a top-level exclusion is the excludes */
-function toCompose(tree) {
+/**
+ * an include (or exclude) with codes or filters needs a system, and one with no value set does too: a compose
+ * can't say what the codes are without one
+ */
+function isSystemless(cs) {
+  return !cs.system && (cs.concept.length > 0 || cs.filter.length > 0 || cs.valueSet.length === 0);
+}
+
+function noSystem() {
+  return new VCLParseException('A code or a filter in the expression has no code system: give it one with (system), or parse it with a default system');
+}
+
+/**
+ * e, as an implicit value set with no system of its own: an error if it would have a code or filter with no system.
+ * Worked out once for each node (an implicit value set inside another is checked when its URL is made)
+ */
+function checkHasSystem(e) {
+  if (systemless(e)) {
+    throw noSystem();
+  }
+}
+
+/**
+ * Whether e has a code, filter, "of" or * with no system: one that isn't inside a (system). Worked out from the
+ * tree, once for each node, so that checking each implicit value set inside another isn't quadratic in the depth.
+ * (A filter's value needs no separate walk: the filter itself is one that needs a system)
+ */
+function systemless(e) {
+  if (e._systemless === undefined) {
+    switch (e.t) {
+      case 'code':
+      case 'filter':
+      case 'of':
+      case 'star':
+        e._systemless = true;
+        break;
+      case 'and':
+      case 'or':
+        e._systemless = e.parts.some(systemless);
+        break;
+      case 'minus':
+        e._systemless = systemless(e.a) || systemless(e.b);
+        break;
+      default:
+        // a scope gives what's in it a system, and a value set needs none
+        e._systemless = false;
+    }
+  }
+  return e._systemless;
+}
+
+/** the includes, with an error if one has no system */
+function checked(list) {
+  if (list.some(isSystemless)) {
+    throw noSystem();
+  }
+  return list;
+}
+
+/** the compose: a top-level exclusion is the excludes. defaultSystem: url or url|version, for what has no system */
+function toCompose(tree, defaultSystem = null) {
   let e = tree;
-  let scope = NO_SCOPE;
+  let scope = defaultSystem ? splitSystemUri(defaultSystem) : NO_SCOPE;
   while (e.t === 'scope') {
     scope = { system: e.system, version: e.version };
     e = e.e;
   }
   if (e.t === 'minus') {
-    return { include: includes(e.a, scope), exclude: includes(e.b, scope) };
+    return { include: checked(includes(e.a, scope)), exclude: checked(includes(e.b, scope)) };
   }
-  return { include: includes(e, scope), exclude: [] };
+  return { include: checked(includes(e, scope)), exclude: [] };
 }
 
 /** the includes whose union is e */
@@ -741,6 +811,10 @@ function ofFilter(e, scope) {
  * the URLs for nested sub-expressions doesn't take time in proportion to their depth times their size.
  */
 function implicitUrl(e, scope) {
+  if (!scope.system) {
+    // the implicit value set has no system of its own, so it has to have one inside it
+    checkHasSystem(e);
+  }
   if (scope.system && e.t !== 'scope') {
     return VCL_URI + percentEncode('(' + scope.system + (scope.version ? '|' + scope.version : '') + ')(') + render(e, true) + percentEncode(')');
   }
@@ -794,7 +868,7 @@ function opSymbol(op) {
 const COMPOUND = ['or', 'and', 'minus'];
 
 /**
- * canonical VCL for e: no white space; a union, intersection or exclusion inside another in brackets;
+ * canonical VCL for e: no white space (but a space between a URI and the '.' of an "of"); a union, intersection or exclusion inside another in brackets;
  * each side of an exclusion in brackets. enc: percent-encoded. Memoised on the node.
  */
 function render(e, enc = false) {
@@ -829,7 +903,9 @@ function render(e, enc = false) {
       r = L(renderCode(e.property) + opSymbol(e.op)) + renderValue(e.value, enc);
       break;
     case 'of':
-      r = renderValue(e.source, enc) + L('.' + renderCode(e.property));
+      // a URI source is followed by a space: without it, the '.' and the property would be read as part of the URI
+      // (or of its version)
+      r = renderValue(e.source, enc) + L((e.source.uri ? ' .' : '.') + renderCode(e.property));
       break;
     case 'vs':
       r = L('^' + e.uri);
@@ -864,7 +940,12 @@ function cleanupEmptyArrays(obj) {
 
 // ---- the API ---------------------------------------------------------------------------------------
 
-function parseVCL(vclExpression, fhirFactory = null) {
+/**
+ * The value set an expression is. defaultSystem (a url, or url|version) is the code system of whatever in it has
+ * none of its own - as if the expression were (defaultSystem)(expression). Without one, a code or a filter with no
+ * code system is an error: a compose can't say what such codes are
+ */
+function parseVCL(vclExpression, fhirFactory = null, defaultSystem = null) {
   if (typeof vclExpression !== 'string') {
     // e.g. a repeated request parameter, which arrives as an array
     throw new VCLParseException('VCL expression must be a string');
@@ -873,15 +954,17 @@ function parseVCL(vclExpression, fhirFactory = null) {
     throw new VCLParseException('VCL expression cannot be empty');
   }
   const tokens = new VCLLexer(vclExpression).tokenize();
-  const result = new VCLParserClass(tokens, fhirFactory).parse();
+  const parser = new VCLParserClass(tokens, fhirFactory);
+  parser.defaultSystem = defaultSystem;
+  const result = parser.parse();
   if (!result) {
     throw new VCLParseException('Parser returned null result');
   }
   return result;
 }
 
-function parseVCLAndSetId(vclExpression, fhirFactory = null) {
-  const valueSet = parseVCL(vclExpression, fhirFactory);
+function parseVCLAndSetId(vclExpression, fhirFactory = null, defaultSystem = null) {
+  const valueSet = parseVCL(vclExpression, fhirFactory, defaultSystem);
   // a hash of the content (as the Java version): the same expression always has the same url
   valueSet.url = `cid:${simpleHash(JSON.stringify(valueSet))}`;
   return valueSet;

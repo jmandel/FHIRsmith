@@ -31,9 +31,7 @@
  * library/fhir/fhirpath/base-host-services.js is a start.
  *
  * Differences from Java:
- *  - long literals (5L), which Java's parser doesn't read, are typed as Integer
  *  - elementDependencies is a Set of the ElementDefinitions (JSON objects) the check used
- *  - the parser drops the backticks from a %constant's name: they are put back (javaConstant)
  *
  * @module library/fhir/fhirpath/fhirpath-engine
  */
@@ -41,11 +39,15 @@
 const { englishMessage } = require('../../i18n/i18nsupport');
 const { VersionUtilities } = require('../version-utilities');
 const { parse } = require('./parser');
-const { Kind, Function, Operation, CollectionStatus, functionToCode } = require('./expression-node');
+const { Kind, Function, Operation, CollectionStatus, functionToCode, operationToCode } = require('./expression-node');
 const {
   TypeDetails, ProfiledType, FHIR_NS, FP_NS, FP_String, FP_Boolean, FP_Integer, FP_Decimal, FP_Quantity, FP_DateTime,
   FP_Time, FP_SimpleTypeInfo, FP_ClassInfo, FP_NUMBERS, javaHashSetOrder, javaListString, isAbsoluteUrl
 } = require('./type-details');
+
+// the types the System model has (FHIRPath's own types): an unqualified type name that isn't a FHIR type is one of these
+const SYSTEM_TYPE_NAMES = ['Boolean', 'String', 'Integer', 'Long', 'Decimal', 'Date', 'DateTime', 'Time', 'Quantity',
+  'SimpleTypeInfo', 'ClassInfo', 'ListTypeInfo', 'TupleTypeInfo'];
 
 const NS_SYSTEM_TYPE = 'http://hl7.org/fhirpath/System.';
 const NS_FHIR_ROOT = 'http://hl7.org/fhir';
@@ -102,6 +104,50 @@ class IssueMessage {
 /** Java's Function.toCode() */
 function toCode(f) {
   return functionToCode(f);
+}
+
+// the categories of types for arithmetic (see arithmeticTypes)
+const SYSTEM_ARITHMETIC_CATEGORIES = {
+  Integer: 'integer', Decimal: 'decimal', String: 'string', Boolean: 'boolean', Date: 'date', DateTime: 'dateTime',
+  Time: 'time', Quantity: 'Quantity', Long: 'unknown'
+};
+const FHIR_ARITHMETIC_CATEGORIES = {
+  integer: 'integer', positiveInt: 'integer', unsignedInt: 'integer', decimal: 'decimal', boolean: 'boolean',
+  string: 'string', uri: 'string', code: 'string', oid: 'string', id: 'string', uuid: 'string', sid: 'string',
+  markdown: 'string', base64Binary: 'string', canonical: 'string', url: 'string', xhtml: 'string',
+  date: 'date', dateTime: 'dateTime', instant: 'dateTime', time: 'time',
+  Quantity: 'Quantity', Age: 'Quantity', Duration: 'Quantity', Distance: 'Quantity', Count: 'Quantity',
+  SimpleQuantity: 'Quantity', MoneyQuantity: 'Quantity', integer64: 'unknown'
+};
+
+/** the result of an operator on a pair of operand categories (the left's type, for date arithmetic), or null if they can't go together */
+function arithmeticResultType(operation, l, r, leftType) {
+  const ln = l === 'integer' || l === 'decimal';
+  const rn = r === 'integer' || r === 'decimal';
+  const ints = l === 'integer' && r === 'integer';
+  // a Quantity with a Quantity or a number (which is a Quantity with a unit of '1')
+  const qty = (l === 'Quantity' || ln) && (r === 'Quantity' || rn) && (l === 'Quantity' || r === 'Quantity');
+  const dateArithmetic = (l === 'date' || l === 'dateTime' || l === 'time') && r === 'Quantity';
+  switch (operation) {
+    case Operation.Plus:
+      if (l === 'string' && r === 'string') {
+        return FP_String;
+      }
+      return ints ? FP_Integer : ln && rn ? FP_Decimal : qty ? FP_Quantity : dateArithmetic ? leftType : null;
+    case Operation.Minus:
+      return ints ? FP_Integer : ln && rn ? FP_Decimal : qty ? FP_Quantity : dateArithmetic ? leftType : null;
+    case Operation.Times:
+      return ints ? FP_Integer : ln && rn ? FP_Decimal : qty ? FP_Quantity : null;
+    case Operation.DivideBy:
+      return ln && rn ? FP_Decimal : qty ? FP_Quantity : null;
+    case Operation.Div:
+    case Operation.Mod:
+      return ints ? FP_Integer : ln && rn ? FP_Decimal : null;
+    case Operation.Concatenate:
+      return l === 'string' && r === 'string' ? FP_String : null;
+    default:
+      return null;
+  }
 }
 
 const uncapitalize = (s) => (s ? s.charAt(0).toLowerCase() + s.substring(1) : s);
@@ -182,18 +228,6 @@ function isDocTypeName(s) {
 /** A constant's primitive value (Base.primitiveValue) */
 function primitiveValue(c) {
   return c == null ? null : c.value != null ? String(c.value) : null;
-}
-
-/**
- * A %constant (or date / time literal) as Java's FHIRConstant has it: as it was written. The
- * parser gives a %name without the backticks it had to be written in (%`vs-x` is %vs-x), so
- * they are put back on a name that isn't an identifier.
- */
-function javaConstant(value) {
-  if (typeof value === 'string' && value.startsWith('%') && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.substring(1))) {
-    return '%`' + value.substring(1) + '`';
-  }
-  return value;
 }
 
 const isSystemVariable = (name) => ['sct', 'loinc', 'ucum', 'resource', 'rootResource', 'context'].includes(name);
@@ -317,7 +351,9 @@ class FHIRPathEngine {
     this.checkWithHostServicesBeforeHand = false;
     this.emitSQLonFHIRWarning = false;
     this.typeWarnings = [];
-    this.doNotEnforceAsCaseSensitive = false;
+    // FHIR type names in is, as and ofType match whatever their case (see resolveTypeName). Strongly
+    // discouraged, and off by default in every version: FHIRPath type names are case sensitive
+    this.fhirPathTypesCaseInsensitive = false;
     this.doNotEnforceAsSingletonRule = false;
     // what Java keeps as its FHIRPathAnalysis
     this.allTypes = new Map();
@@ -338,7 +374,6 @@ class FHIRPathEngine {
 
   initFlags() {
     if (!VersionUtilities.isR5Plus(this.version)) {
-      this.doNotEnforceAsCaseSensitive = true;
       this.doNotEnforceAsSingletonRule = true;
     }
   }
@@ -945,8 +980,66 @@ class FHIRPathEngine {
     }
   }
 
-  compareTypeNames(left, right) {
-    return this.doNotEnforceAsCaseSensitive ? left.toLowerCase() === right.toLowerCase() : left === right;
+  /**
+   * Resolves a type name in is, as or ofType (the operator or the function). A qualified name (System.X, FHIR.x,
+   * CDA.x) names its model. An unqualified name is a type of the context's model (FHIR) if there is one, and
+   * otherwise a System type: Quantity is FHIR.Quantity, String is System.String. Type names are case sensitive,
+   * unless fhirPathTypesCaseInsensitive is set: then a FHIR type name matches whatever its case, so String is
+   * FHIR.string (and doesn't fall through to System), and so is FHIR.sTRING
+   *
+   * @returns {string|null} the qualified name (System.X, FHIR.x, CDA.x), or null if there's no such type
+   */
+  resolveTypeName(tn) {
+    if (tn == null) {
+      return null;
+    }
+    const i = tn.indexOf('.');
+    if (i < 0) {
+      const f = this.fhirTypeName(tn);
+      if (f != null) {
+        return 'FHIR.' + f;
+      }
+      return SYSTEM_TYPE_NAMES.includes(tn) ? 'System.' + tn : null;
+    }
+    const ns = tn.substring(0, i);
+    const n = tn.substring(i + 1);
+    if (ns === 'System') {
+      return SYSTEM_TYPE_NAMES.includes(n) ? tn : null;
+    } else if (ns === 'FHIR') {
+      const f = this.fhirTypeName(n);
+      return f == null ? null : 'FHIR.' + f;
+    } else if (ns === 'CDA') {
+      return this.isKnownType(tn) ? tn : null;
+    }
+    return null;
+  }
+
+  /** The FHIR type with the name n (whatever its case, if fhirPathTypesCaseInsensitive is set), or null */
+  fhirTypeName(n) {
+    if (!n || n.includes('.')) {
+      return null;
+    }
+    try {
+      const sd = this.worker.fetchTypeDefinition(n);
+      if (sd != null && sd.type === n) {
+        return n;
+      }
+    } catch (e) {
+      // not a type
+    }
+    if (!this.fhirPathTypesCaseInsensitive) {
+      return null;
+    }
+    if (this.fhirTypeNamesByLowerCase == null) {
+      this.fhirTypeNamesByLowerCase = new Map();
+      for (const sd of this.allTypes.values()) {
+        const t = sd.type ?? sd.name;
+        if (t && !this.fhirTypeNamesByLowerCase.has(t.toLowerCase())) {
+          this.fhirTypeNamesByLowerCase.set(t.toLowerCase(), t);
+        }
+      }
+    }
+    return this.fhirTypeNamesByLowerCase.get(n.toLowerCase()) ?? null;
   }
 
   isKnownType(tn) {
@@ -992,10 +1085,82 @@ class FHIRPathEngine {
     }
   }
 
+  /**
+   * The type of the result of an arithmetic operator (+ - * / div mod &), from the possible types of its operands:
+   * the pairings that can go together, as the operators allow when the expression is run. If none can (and the types
+   * of both sides are known), the expression is an error: 1 + 'a', 'a' - 'b', true * 2. An operand of an abstract type,
+   * a logical model, or a type that can't be found could be anything, so it's never an error (as Java's arithmeticTypes)
+   */
+  arithmeticTypes(left, operation, right, expr) {
+    const result = new TypeDetails(CollectionStatus.SINGLETON);
+    if (expr.kind === Kind.Unary) {
+      // a sign (-x is 0 - x): the type of its operand. Not checked: sort() takes a sign on anything (descending)
+      for (const t of right.getTypes()) {
+        result.addType(t);
+      }
+      return result;
+    }
+    if (left.hasNoTypes() || right.hasNoTypes()) {
+      if (operation === Operation.Concatenate) {
+        result.addType(FP_String);
+      }
+      return result;
+    }
+    let unknown = false;
+    let dates = true;
+    for (const lt of left.getTypes()) {
+      const lc = this.arithmeticCategory(lt);
+      dates = dates && (lc === 'date' || lc === 'dateTime');
+      for (const rt of right.getTypes()) {
+        const rc = this.arithmeticCategory(rt);
+        if (lc === 'unknown' || rc === 'unknown') {
+          unknown = true;
+        } else {
+          const t = arithmeticResultType(operation, lc, rc, lt);
+          if (t != null) {
+            result.addType(t);
+          }
+        }
+      }
+    }
+    if (result.hasNoTypes() && !unknown) {
+      if (dates && operation === Operation.Plus) {
+        throw new PathEngineException(this.messages.formatMessage('FHIRPATH_ARITHMETIC_PLUS', right.getType(), left.getType()), 'FHIRPATH_ARITHMETIC_PLUS', expr.opStart, expr.toString());
+      } else if (dates && operation === Operation.Minus) {
+        throw new PathEngineException(this.messages.formatMessage('FHIRPATH_ARITHMETIC_MINUS', right.getType(), left.getType()), 'FHIRPATH_ARITHMETIC_MINUS', expr.opStart, expr.toString());
+      } else {
+        throw new PathEngineException(this.messages.formatMessage('FHIRPATH_OP_INCOMPATIBLE', operationToCode(operation), left.describe(), right.describe()), 'FHIRPATH_OP_INCOMPATIBLE', expr.opStart, expr.toString());
+      }
+    }
+    if (operation === Operation.Concatenate) {
+      return new TypeDetails(CollectionStatus.SINGLETON, FP_String);
+    }
+    return result;
+  }
+
+  /** what an operand type is, for arithmetic (as Java's arithmeticCategory) */
+  arithmeticCategory(type) {
+    if (type.startsWith(FP_NS)) {
+      const sn = type.substring(FP_NS.length);
+      return SYSTEM_ARITHMETIC_CATEGORIES[sn.startsWith('System.') ? sn.substring(7) : sn] || 'other';
+    }
+    if (type.includes('#')) {
+      return 'other'; // an element defined in a type or a resource
+    }
+    let sd = null;
+    try {
+      sd = isAbsoluteUrl(type) ? this.worker.fetchStructureDefinition(type) : this.worker.fetchTypeDefinition(type);
+    } catch (e) {
+      sd = null;
+    }
+    if (sd == null || sd.kind === 'logical' || sd.abstract === true || !sd.type) {
+      return 'unknown';
+    }
+    return FHIR_ARITHMETIC_CATEGORIES[sd.type] || 'other';
+  }
+
   operateTypes(left, operation, right, expr) {
-    const w = this.worker;
     const boolean = () => new TypeDetails(CollectionStatus.SINGLETON, FP_Boolean);
-    let result;
     switch (operation) {
       case Operation.Equals:
       case Operation.Equivalent:
@@ -1026,70 +1191,14 @@ class FHIRPathEngine {
       case Operation.Implies:
         return boolean();
       case Operation.Times:
-        this.checkCardinalityForSingle(left, operation, right, expr);
-        result = new TypeDetails(CollectionStatus.SINGLETON);
-        if (left.hasType(w, 'integer') && right.hasType(w, 'integer')) {
-          result.addType(FP_Integer);
-        } else if (left.hasType(w, 'integer', 'decimal') && right.hasType(w, 'integer', 'decimal')) {
-          result.addType(FP_Decimal);
-        }
-        return result;
       case Operation.DivideBy:
-        this.checkCardinalityForSingle(left, operation, right, expr);
-        result = new TypeDetails(CollectionStatus.SINGLETON);
-        if (left.hasType(w, 'integer') && right.hasType(w, 'integer')) {
-          result.addType(FP_Decimal);
-        } else if (left.hasType(w, 'integer', 'decimal') && right.hasType(w, 'integer', 'decimal')) {
-          result.addType(FP_Decimal);
-        }
-        return result;
       case Operation.Concatenate:
-        this.checkCardinalityForSingle(left, operation, right, expr);
-        return new TypeDetails(CollectionStatus.SINGLETON, FP_String);
       case Operation.Plus:
-        this.checkCardinalityForSingle(left, operation, right, expr);
-        result = new TypeDetails(CollectionStatus.SINGLETON);
-        if (left.hasType(w, 'integer') && right.hasType(w, 'integer')) {
-          result.addType(FP_Integer);
-        } else if (left.hasType(w, 'integer', 'decimal') && right.hasType(w, 'integer', 'decimal')) {
-          result.addType(FP_Decimal);
-        } else if (left.hasType(w, 'string', 'id', 'code', 'uri') && right.hasType(w, 'string', 'id', 'code', 'uri')) {
-          result.addType(FP_String);
-        } else if (left.hasType(w, 'date', 'dateTime', 'instant')) {
-          if (right.hasType(w, 'Quantity')) {
-            result.addType(left.getType());
-          } else {
-            throw new PathEngineException(this.messages.formatMessage('FHIRPATH_ARITHMETIC_PLUS', right.getType(), left.getType()), 'FHIRPATH_ARITHMETIC_PLUS', expr.opStart, expr.toString());
-          }
-        }
-        return result;
       case Operation.Minus:
-        this.checkCardinalityForSingle(left, operation, right, expr);
-        result = new TypeDetails(CollectionStatus.SINGLETON);
-        if (left.hasType(w, 'integer') && right.hasType(w, 'integer')) {
-          result.addType(FP_Integer);
-        } else if (left.hasType(w, 'integer', 'decimal') && right.hasType(w, 'integer', 'decimal')) {
-          result.addType(FP_Decimal);
-        } else if (left.hasType(w, 'Quantity') && right.hasType(w, 'Quantity')) {
-          result.addType(FP_Quantity);
-        } else if (left.hasType(w, 'date', 'dateTime', 'instant')) {
-          if (right.hasType(w, 'Quantity')) {
-            result.addType(left.getType());
-          } else {
-            throw new PathEngineException(this.messages.formatMessage('FHIRPATH_ARITHMETIC_MINUS', right.getType(), left.getType()), 'FHIRPATH_ARITHMETIC_MINUS', expr.opStart, expr.toString());
-          }
-        }
-        return result;
       case Operation.Div:
       case Operation.Mod:
         this.checkCardinalityForSingle(left, operation, right, expr);
-        result = new TypeDetails(CollectionStatus.SINGLETON);
-        if (left.hasType(w, 'integer') && right.hasType(w, 'integer')) {
-          result.addType(FP_Integer);
-        } else if (left.hasType(w, 'integer', 'decimal') && right.hasType(w, 'integer', 'decimal')) {
-          result.addType(FP_Decimal);
-        }
-        return result;
+        return this.arithmeticTypes(left, operation, right, expr);
       case Operation.In:
       case Operation.MemberOf:
       case Operation.Contains:
@@ -1105,12 +1214,11 @@ class FHIRPathEngine {
         case 'boolean':
           return new TypeDetails(CollectionStatus.SINGLETON, FP_Boolean);
         case 'integer':
-        case 'integer64': // (Java doesn't have these)
           return new TypeDetails(CollectionStatus.SINGLETON, FP_Integer);
         case 'decimal':
           return new TypeDetails(CollectionStatus.SINGLETON, FP_Decimal);
         case 'constant':
-          return this.resolveConstantTypeName(context, javaConstant(constant.value), expr, mode);
+          return this.resolveConstantTypeName(context, constant.value, expr, mode);
         case 'Quantity':
           return new TypeDetails(CollectionStatus.SINGLETON, FP_Quantity);
         default:
@@ -1488,6 +1596,7 @@ class FHIRPathEngine {
         this.checkParamTypes(exp, code, paramTypes, S(FP_String));
         const p = exp.parameters[0];
         if (p.kind === Kind.Constant && p.constant != null) {
+          // (a %constant as it was written, as Java has it - for the warning when it isn't known)
           const url = primitiveValue(p.constant);
           if (!isAbsoluteUrl(url) && focus.hasType('Extension')) {
             const res = new TypeDetails(CollectionStatus.ORDERED);
@@ -1711,10 +1820,13 @@ class FHIRPathEngine {
     if (p.inner != null) {
       tn = p.name + '.' + p.inner.name;
     } else {
-      tn = 'FHIR.' + p.name;
+      tn = p.name;
     }
+    // resolved as is, as and ofType resolve it (resolveTypeName): an unknown name is left as a FHIR type name
+    const rtn = this.resolveTypeName(tn);
+    tn = rtn != null ? rtn : tn.includes('.') ? tn : 'FHIR.' + tn;
     if (tn.startsWith('System.')) {
-      tn = tn.substring(7);
+      tn = FP_NS + tn; // as TypeDetails names System types (http://hl7.org/fhirpath/System.String)
     } else if (tn.startsWith('FHIR.')) {
       tn = pathURL(NS_FHIR_ROOT, 'StructureDefinition', tn.substring(5));
     } else if (tn.startsWith('CDA.')) {
@@ -1877,6 +1989,15 @@ class FHIRPathEngine {
       throw this.makeException(expr, 'FHIRPATH_NO_TYPE', '', 'getChildTypesByName');
     }
     if (type === 'http://hl7.org/fhir/StructureDefinition/xhtml') {
+      return;
+    }
+    if (type === FP_Quantity) {
+      // a System.Quantity has a value and a unit (the UCUM code, or a calendar duration keyword: see systemUnit)
+      if (name === 'value') {
+        result.addType(FP_Decimal);
+      } else if (name === 'unit') {
+        result.addType(FP_String);
+      }
       return;
     }
     if (type === FP_SimpleTypeInfo) {

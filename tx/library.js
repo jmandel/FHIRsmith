@@ -18,7 +18,6 @@ const {readFileSync} = require("fs");
 const https = require('https');
 const http = require('http');
 const {LoincServicesFactory} = require("./cs/cs-loinc");
-const {RxNormServicesFactory} = require("./cs/cs-rxnorm");
 const {NdcServicesFactory} = require("./cs/cs-ndc");
 const {UniiServicesFactory} = require("./cs/cs-unii");
 const {SnomedServicesFactory} = require("./cs/cs-snomed");
@@ -79,11 +78,16 @@ async function folderSize(dir) {
  * based on the stated FHIR version, and the other (optional) context information
  *
  */
-// the code system each sqlite-v2 source type's file must hold (loadSqliteV2)
+// the code system each sqlite-v2 source type's file must hold (loadSqliteV2); `sqlite-v2`: any,
+// the one the file names
 const SQLITE_V2_SYSTEMS = {
+  'sqlite-v2': null,
   'snomed-v2': 'http://snomed.info/sct',
   'loinc-v2': 'http://loinc.org',
-  'rxnorm-v2': 'http://www.nlm.nih.gov/research/umls/rxnorm'
+  'rxnorm-v2': 'http://www.nlm.nih.gov/research/umls/rxnorm',
+  'ndc-v2': 'http://hl7.org/fhir/sid/ndc',
+  'unii-v2': 'http://fdasis.nlm.nih.gov',
+  'cpt-v2': 'http://www.ama-assn.org/go/cpt'
 };
 
 class Library {
@@ -184,9 +188,9 @@ class Library {
   mimeTypesReadOnly = false;
 
   /**
-   * {boolean} a tx-worker (cluster.md): the LOINC, RxNorm, NDC, UNII, CPT and OMOP databases
-   * are the master's, which sets them up (LOINC's journal mode, the LOINC and RxNorm indexes)
-   * before the workers start. This process opens them read-only
+   * {boolean} a tx-worker (cluster.md): the LOINC, NDC, UNII, CPT and OMOP databases are the
+   * master's, which sets them up (LOINC's journal mode and indexes) before the workers start.
+   * This process opens them read-only
    */
   terminologyDatabasesReadOnly = false;
 
@@ -484,9 +488,6 @@ class Library {
         await this.loadLoinc(details, isDefault, mode);
         break;
 
-      case 'rxnorm':
-        await this.loadRxnorm(details, isDefault, mode);
-        break;
 
       case 'ndc':
         await this.loadNdc(details, isDefault, mode);
@@ -512,9 +513,13 @@ class Library {
         await this.loadIcd11(details, isDefault, mode);
         break;
 
+      case 'sqlite-v2':
       case 'snomed-v2':
       case 'loinc-v2':
       case 'rxnorm-v2':
+      case 'ndc-v2':
+      case 'unii-v2':
+      case 'cpt-v2':
         await this.loadSqliteV2(type, details, isDefault, mode);
         break;
 
@@ -545,6 +550,9 @@ class Library {
       case 'file':
         await this.loadFile(details, isDefault, mode);
         break;
+
+      case 'rxnorm':
+        throw new Error(`The library source '${type}:${details}' is no longer used: RxNorm is served from a sqlite-v2 file - import the release with tx-import rxnorm-v2, and load it with rxnorm-v2:<file> (tx/importers/readme.md)`);
 
       case 'rest':
         throw new Error(`The library source '${type}:${details}' is no longer used: a rest endpoint's terminology is published by the tx endpoint ` +
@@ -840,17 +848,6 @@ class Library {
     this.#syndicateBinary('loinc', loincFN, loinc);
   }
 
-  async loadRxnorm(details, isDefault, mode) {
-    const rxNormFN = await this.getOrDownloadFile(details);
-    if (mode === "fetch" || mode === "npm") {
-      return;
-    }
-    const rxn = new RxNormServicesFactory(this.i18n, rxNormFN, { readOnly: this.terminologyDatabasesReadOnly });
-    await rxn.load();
-    this.registerProvider(rxNormFN, rxn, isDefault);
-    this.#syndicateBinary('rxnorm', rxNormFN, rxn);
-  }
-
   async loadNdc(details, isDefault, mode) {
     const ndcFN = await this.getOrDownloadFile(details);
     if (mode === "fetch" || mode === "npm") {
@@ -1127,8 +1124,9 @@ class Library {
   }
 
   /**
-   * A SNOMED CT, LOINC or RxNorm file in the sqlite-v2 format (tx/sqlite-v2; source syntax
-   * `snomed-v2:<file>`, `loinc-v2:<file>`, `rxnorm-v2:<file>`, with `!` as for the other types).
+   * A file in the sqlite-v2 format (tx/sqlite-v2; source syntax `sqlite-v2:<file>` for a file of
+   * any code system, or `snomed-v2:`, `loinc-v2:`, `rxnorm-v2:`, `ndc-v2:`, `unii-v2:`, `cpt-v2:`,
+   * which also check the system the file holds; with `!` as for the other types).
    * Opt-in: the engine (and its roaring dependency) is required only when a library names such a
    * file. The file is opened read-only, so tx-workers in a cluster load the same line as the master.
    */
@@ -1140,7 +1138,7 @@ class Library {
     const { loadSqliteV2Factory } = require('./sqlite-v2');
     const factory = await loadSqliteV2Factory(this.i18n, fn);
     const expected = SQLITE_V2_SYSTEMS[type];
-    if (factory.system() !== expected) {
+    if (expected != null && factory.system() !== expected) {
       throw new Error(`${type}:${details}: the file holds ${factory.system()}, not ${expected}`);
     }
     this.registerProvider(fn, factory, isDefault);
@@ -1516,9 +1514,10 @@ class Library {
       const request = protocol.get(url, (response) => {
         // Handle redirects
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-          return this.downloadFile(response.headers.location, filePath)
+          this.downloadFile(response.headers.location, filePath)
             .then(resolve)
             .catch(reject);
+          return;
         }
 
         // Check for successful response

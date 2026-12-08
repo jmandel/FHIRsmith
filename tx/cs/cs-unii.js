@@ -1,8 +1,7 @@
-const sqlite3 = require('sqlite3').verbose();
 const assert = require('assert');
 const { CodeSystem } = require('../library/codesystem');
 const { CodeSystemProvider, CodeSystemFactoryProvider} = require('./cs-api');
-const { guarded } = require('../library/sqlite-utilities');
+const { SqliteDatabase, SqliteWorkerPool } = require('../../library/sql/node-sqlite');
 
 class UniiConcept {
   constructor(code, display) {
@@ -12,16 +11,34 @@ class UniiConcept {
   }
 }
 
+/**
+ * A walk over all the UNII codes, read from the database a batch at a time (in UniiKey order)
+ */
+class UniiIteratorContext {
+  constructor(total) {
+    this.total = total;
+    this.lastKey = -1;
+    this.buffer = [];
+    this.done = total === 0;
+  }
+}
+
+const ITERATOR_BATCH = 1000;
+
 class UniiServices extends CodeSystemProvider {
-  constructor(opContext, supplements, db, version) {
+  constructor(opContext, supplements, db, version, ownsDb = true, count = null) {
     super(opContext, supplements);
     this.db = db;
     this._version = version;
+    this.ownsDb = ownsDb;
+    this._count = count;
   }
 
   // Clean up database connection when provider is destroyed
   close() {
-    this.closeDb();
+    if (this.ownsDb !== false) {
+      this.closeDb();
+    }
   }
 
   // Metadata methods
@@ -41,8 +58,14 @@ class UniiServices extends CodeSystemProvider {
     return 'UNII Codes';
   }
 
-  totalCount() {
-    return -1; // Database-driven, use count query if needed
+  /**
+   * The number of UNII codes: counted when the factory loads, or here if it wasn't (#487)
+   */
+  async totalCount() {
+    if (this._count == null) {
+      this._count = await this.#getTotalCount();
+    }
+    return this._count;
   }
 
   hasParents() {
@@ -139,63 +162,95 @@ class UniiServices extends CodeSystemProvider {
 
   // Database helper methods
   async #getVersion() {
-    return new Promise((resolve, reject) => {
-      this.db.get('SELECT Version FROM UniiVersion', guarded(reject, (err, row) => {
-        if (err) reject(err);
-        else resolve(row ? row.Version : 'unknown');
-      }));
-    });
+    const row = await this.db.get('SELECT Version FROM UniiVersion');
+    return row ? row.Version : 'unknown';
   }
 
   async #getTotalCount() {
-    return new Promise((resolve, reject) => {
-      this.db.get('SELECT COUNT(*) as count FROM Unii', guarded(reject, (err, row) => {
-        if (err) reject(err);
-        else resolve(row.count);
-      }));
-    });
+    const row = await this.db.get('SELECT COUNT(*) as count FROM Unii');
+    return row.count;
   }
 
   // Lookup methods
   async locate(code) {
-    
+
     assert(!code || typeof code === 'string', 'code must be string');
     if (!code) return { context: null, message: 'Empty code' };
 
-    return new Promise((resolve, reject) => {
-      // First query: get main concept
-      this.db.get('SELECT UniiKey, Display FROM Unii WHERE Code = ?', [code], guarded(reject, (err, row) => {
-        if (err) {
-          return reject(err);
-        }
+    // First query: get main concept
+    const row = await this.db.get('SELECT UniiKey, Display FROM Unii WHERE Code = ?', [code]);
+    if (!row) {
+      return { context: null, message: `UNII Code '${code}' not found` };
+    }
 
-        if (!row) {
-          return resolve({ context: null, message: `UNII Code '${code}' not found` });
-        }
+    const concept = new UniiConcept(code, row.Display);
+    const uniiKey = row.UniiKey;
 
-        const concept = new UniiConcept(code, row.Display);
-        const uniiKey = row.UniiKey;
+    // Second query: get all descriptions
+    const rows = await this.db.all('SELECT Display FROM UniiDesc WHERE UniiKey = ?', [uniiKey]);
 
-        // Second query: get all descriptions
-        this.db.all('SELECT Display FROM UniiDesc WHERE UniiKey = ?', [uniiKey], guarded(reject, (err, rows) => {
-          if (err) return reject(err);
-
-          // Add unique descriptions to others array
-          rows.forEach(descRow => {
-            const desc = descRow.Display;
-            if (desc && desc.trim() && !concept.others.includes(desc.trim())) {
-              concept.others.push(desc.trim());
-            }
-          });
-
-          resolve({ context: concept, message: undefined });
-        }));
-      }));
+    // Add unique descriptions to others array
+    rows.forEach(descRow => {
+      const desc = descRow.Display;
+      if (desc && desc.trim() && !concept.others.includes(desc.trim())) {
+        concept.others.push(desc.trim());
+      }
     });
+
+    return { context: concept, message: undefined };
   }
 
   versionAlgorithm() {
     return 'date';
+  }
+
+  // Iterator methods: UNII has no hierarchy, so only the whole code system can be walked (#487)
+  async iterator(context) {
+    if (context) {
+      await this.#ensureContext(context);
+      return new UniiIteratorContext(0);
+    }
+    return new UniiIteratorContext(await this.totalCount());
+  }
+
+  async nextContext(iteratorContext) {
+    if (!iteratorContext) {
+      return null;
+    }
+    if (iteratorContext.buffer.length === 0 && !iteratorContext.done) {
+      await this.#readBatch(iteratorContext);
+    }
+    return iteratorContext.buffer.length > 0 ? iteratorContext.buffer.shift() : null;
+  }
+
+  async #readBatch(iteratorContext) {
+    const rows = await this.db.all('SELECT UniiKey, Code, Display FROM Unii WHERE UniiKey > ? ORDER BY UniiKey LIMIT ?',
+      [iteratorContext.lastKey, ITERATOR_BATCH]);
+    if (rows.length < ITERATOR_BATCH) {
+      iteratorContext.done = true;
+    }
+    if (rows.length === 0) {
+      return;
+    }
+    const first = rows[0].UniiKey;
+    const last = rows[rows.length - 1].UniiKey;
+    iteratorContext.lastKey = last;
+    const byKey = new Map();
+    for (const row of rows) {
+      const concept = new UniiConcept(row.Code, row.Display);
+      byKey.set(row.UniiKey, concept);
+      iteratorContext.buffer.push(concept);
+    }
+    // the other descriptions, as locate() gives them
+    const descs = await this.db.all('SELECT UniiKey, Display FROM UniiDesc WHERE UniiKey BETWEEN ? AND ? ORDER BY UniiDescKey',
+      [first, last]);
+    for (const row of descs) {
+      const concept = byKey.get(row.UniiKey);
+      const desc = row.Display ? row.Display.trim() : '';
+      if (concept && desc && !concept.others.includes(desc)) {
+        concept.others.push(desc);
+      }
+    }
   }
 }
 
@@ -208,22 +263,20 @@ class UniiServicesFactory extends CodeSystemFactoryProvider {
     super(i18n);
     this.dbPath = dbPath;
     this.readOnly = !!options.readOnly;
+    this._pool = null;
     this.uses = 0;
     this._version = null;
+    this._count = null;
   }
 
   async load() {
-    const db = new sqlite3.Database(this.dbPath, sqlite3.OPEN_READONLY);
+    const db = new SqliteDatabase(this.dbPath, { readOnly: this.readOnly });
     try {
-      const row = await new Promise((resolve, reject) => {
-        db.get('SELECT Version FROM UniiVersion', (err, result) => {
-          if (err) reject(new Error(err));
-          else resolve(result);
-        });
-      });
+      const row = db.get('SELECT Version FROM UniiVersion');
       this._version = row ? row.Version : 'unknown';
+      this._count = db.get('SELECT COUNT(*) as count FROM Unii').count;
     } finally {
-      await new Promise((resolve) => db.close(() => resolve()));
+      db.close();
     }
   }
 
@@ -239,11 +292,25 @@ class UniiServicesFactory extends CodeSystemFactoryProvider {
     return this._version;
   }
 
+  #pool() {
+    if (!this._pool || this._pool.closed) {
+      this._pool = new SqliteWorkerPool(this.dbPath, { size: 1, readOnly: this.readOnly });
+    }
+    return this._pool;
+  }
+
   build(opContext, supplements) {
     this.uses++;
 
-    const db = this.readOnly ? new sqlite3.Database(this.dbPath, sqlite3.OPEN_READONLY) : new sqlite3.Database(this.dbPath);
-    return new UniiServices(opContext, supplements, db, this._version);
+    return new UniiServices(opContext, supplements, this.#pool(), this._version, false, this._count);
+  }
+
+  async close() {
+    const pool = this._pool;
+    this._pool = null;
+    if (pool && !pool.closed) {
+      await pool.close();
+    }
   }
 
   // eslint-disable-next-line no-unused-vars
@@ -271,5 +338,6 @@ class UniiServicesFactory extends CodeSystemFactoryProvider {
 module.exports = {
   UniiServices,
   UniiServicesFactory,
-  UniiConcept
+  UniiConcept,
+  UniiIteratorContext
 };

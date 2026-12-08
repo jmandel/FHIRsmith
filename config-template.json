@@ -14,6 +14,9 @@
   // },
   "server": {
     "port": 3000,
+    // The email address of the server's administrator: required to run the tx module, which
+    // names it to a client refused for sending a code system the server supports itself
+    "administratorEmail": "admin@example.org",
     // Any site's scripts may call the APIs. Not "credentials": true - that lets other sites'
     // scripts read what a logged in user sees; API clients send tokens in a header instead
     "cors": {
@@ -52,6 +55,17 @@
     // set false to turn the check off (e.g. a server with no internet access)
     "enabled": true,
     "intervalHours": 24
+  },
+  // An hour after it starts, and then once a day, the server posts its FHIRsmith version, its
+  // hostName, the names of the modules it runs and roughly how many requests a day it serves
+  // to the FHIRsmith server tracker (https://www.healthintersections.com.au/tracker), which
+  // lists the servers it has heard from in the last two days. server.administratorEmail is sent
+  // too, if set - solely so the FHIRsmith team can contact you about operational or security
+  // problems; only the tracker's administrators see it. Nothing else is sent. Set
+  // "post": false to stop it. A server whose hostName is localhost (or 127.0.0.1, local.fhir.org,
+  // ...) never posts. See CONFIGURATION.md, "Server tracker"
+  "tracker": {
+    "post": true
   },
   // Outbound email, over SMTP. Optional: without it nothing is emailed. user/password are
   // optional too (an open relay); secure defaults to true for port 465, otherwise STARTTLS
@@ -210,8 +224,9 @@
     "packages": {
       "enabled": false,
       "database": "/absolute/path/to/packages.db",
-      // how many connections requests read the database through (each runs one query at a
-      // time; the crawler writes through another). 0: everything through the one. Optional; 4
+      // how many connections searches and lists read the database through, each on a worker
+      // thread and running one query at a time (the crawler writes through another, the writer).
+      // 0: searches and lists through the writer. Optional; 4
       "readConnections": 4,
       "mirrorPath": "/absolute/path/to/mirror",
       // a crawl on demand is started by the server's administrators, logged in, on /packages/log.
@@ -472,6 +487,14 @@
       // secret, but it keeps out submissions that aren't from the publisher. Omit it and
       // submissions need no token
       "token": "9D1C23C0-3915-4542-882E-2BCC55645DF8"
+    },
+    // The server tracker's receiving end, at /tracker: the list of FHIRsmith servers that have
+    // posted (see the top-level "tracker" block). Only one server needs to run this - www.healthintersections.com.au
+    // does. See tracker/readme.md
+    "tracker": {
+      "enabled": false,
+      // how long a server is listed after its last post
+      "keepHours": 48
     },
     // TestReports from TxTester and other tools, at /testing. See testing/readme.md
     "testing": {

@@ -367,6 +367,13 @@ class FhirCodeSystemProvider extends BaseCSServices {
   }
 
   /**
+   * @returns {string|null} CodeSystem.hierarchyMeaning, if it has one
+   */
+  hierarchyMeaning() {
+    return (this.codeSystem && this.codeSystem.jsonObj && this.codeSystem.jsonObj.hierarchyMeaning) || null;
+  }
+
+  /**
    * @param {string} checkVersion - First version
    * @param {string} actualVersion - Second version
    * @returns {boolean} True if v1 is more detailed than v2
@@ -1025,7 +1032,9 @@ class FhirCodeSystemProvider extends BaseCSServices {
     if (!(ctxt instanceof FhirCodeSystemProviderContext) || (typeof code === 'string' && ctxt.code !== code)) {
       return null;
     }
-    return new Set(this.hasParents() ? this.codeSystem.getAncestors(ctxt.code) : []);
+    // a hierarchy that isn't is-a doesn't say anything subsumes anything (triage B16)
+    const isA = !this.hierarchyMeaning() || this.hierarchyMeaning() === 'is-a';
+    return new Set(this.hasParents() && isA ? this.codeSystem.getAncestors(ctxt.code) : []);
   }
 
   /**
@@ -1153,7 +1162,10 @@ class FhirCodeSystemProvider extends BaseCSServices {
         let parts = [];
         parts.push({ name: 'code', valueCode: 'parent' });
         parts.push({ name: 'value', valueCode: parentCode });
-        parts.push({ name: 'description', valueString: await this.display(parentCode) });
+        const parentDisplay = await this.display(parentCode);
+        if (parentDisplay) {
+          parts.push({ name: 'description', valueString: parentDisplay });
+        }
         params.push({ name: 'property', part : [...parts]});
       }
     }
@@ -1166,7 +1178,10 @@ class FhirCodeSystemProvider extends BaseCSServices {
           let parts = [];
           parts.push({ name: 'code', valueCode: 'child' });
           parts.push({ name: 'value', valueCode: childCode });
-          parts.push({ name: 'description', valueString: await this.display(childCode) });
+          const childDisplay = await this.display(childCode);
+          if (childDisplay) {
+            parts.push({ name: 'description', valueString: childDisplay });
+          }
           params.push({ name: 'property', part : [...parts]});
         }
       }
@@ -1207,12 +1222,12 @@ class FhirCodeSystemProvider extends BaseCSServices {
     }
     // Supported hierarchy filters
     if ((prop === 'concept' || prop === 'code') &&
-      ['is-a', 'descendent-of', 'descendent-leaf', 'is-not-a', 'child-of', 'in', 'not-in', '=', 'regex'].includes(op)) {
+      ['is-a', 'descendent-of', 'descendent-leaf', 'is-not-a', 'child-of', 'generalizes', 'in', 'not-in', '=', 'regex'].includes(op)) {
       return true;
     }
 
-    // Child existence filter
-    if (prop === 'child' && op === 'exists') {
+    // Child and parent existence filters
+    if ((prop === 'child' || prop === 'parent') && op === 'exists') {
       return true;
     }
 
@@ -1510,10 +1525,13 @@ class FhirCodeSystemProvider extends BaseCSServices {
       if (prop === 'child' && op === 'exists' && !this.redefinesStandardProperty('child')) {
         results = await this._handleChildExistsFilter(filterContext, value);
       }
+      if (prop === 'parent' && op === 'exists' && !this.redefinesStandardProperty('parent')) {
+        results = await this._handleParentExistsFilter(filterContext, value);
+      }
 
       // Handle property-based filters
       const propertyDefs = this.propertyDefinitions();
-      if (propertyDefs && !(prop === 'child' && results)) {
+      if (propertyDefs && !((prop === 'child' || prop === 'parent') && results)) {
         const propertyDef = propertyDefs.find(p => p.code === prop);
         if (propertyDef) {
           results = await this._handlePropertyFilter(filterContext, propertyDef, op, value);
@@ -1557,7 +1575,7 @@ class FhirCodeSystemProvider extends BaseCSServices {
     if (prop === 'concept' || prop === 'code') {
       return op === 'is-a' || op === 'descendent-of' || op === 'descendent-leaf' || op === 'is-not-a' || op === 'regex';
     }
-    if (prop === 'child' && op === 'exists') {
+    if ((prop === 'child' || prop === 'parent') && op === 'exists') {
       return true;
     }
     const propertyDefs = this.propertyDefinitions();
@@ -1619,6 +1637,19 @@ class FhirCodeSystemProvider extends BaseCSServices {
     } else if (op === 'child-of') {
       // Find all descendants of the specified code
       await this._addChildren(results, value);
+    } else if (op === 'generalizes') {
+      // the code and the codes it is a kind of: its ancestors (triage B17)
+      const concept = this.codeSystem.getConceptByCode(value);
+      if (concept) {
+        results.add(concept, 0);
+        for (const code of this.codeSystem.getAncestors(value)) {
+          this.opContext.deadCheck('cs:conceptFilter:generalizes');
+          const ancestor = this.codeSystem.getConceptByCode(code);
+          if (ancestor && code !== value) {
+            results.add(ancestor, 0);
+          }
+        }
+      }
     } else if (op === 'is-not-a') {
       // Find all concepts that are NOT descendants of the specified code
       const excludeDescendants = this.codeSystem.getDescendants(value);
@@ -1755,6 +1786,32 @@ class FhirCodeSystemProvider extends BaseCSServices {
       this.opContext.deadCheck('cs:childExistsFilter');
       const hasChildren = this.codeSystem.getChildren(code).length > 0;
       if (hasChildren === wantChildren) {
+        const concept = this.codeSystem.getConceptByCode(code);
+        if (concept) {
+          results.add(concept, 0);
+        }
+      }
+    }
+
+    return results;
+  }
+
+  /**
+   * Handle parent exists filter (over nested concept hierarchy and explicit parent properties)
+   * @param {FilterExecutionContext} filterContext - Filter context
+   * @param {string} value - 'true' or 'false'
+   * @returns {Promise<FhirCodeSystemProviderFilterContext>} Filter results
+   * @private
+   */
+  async _handleParentExistsFilter(filterContext, value) {
+    const results = new FhirCodeSystemProviderFilterContext();
+    const wantParents = (value === 'true');
+
+    const allCodes = this.codeSystem.getAllCodes();
+    for (const code of allCodes) {
+      this.opContext.deadCheck('cs:parentExistsFilter');
+      const hasParents = this.codeSystem.getParents(code).length > 0;
+      if (hasParents === wantParents) {
         const concept = this.codeSystem.getConceptByCode(code);
         if (concept) {
           results.add(concept, 0);

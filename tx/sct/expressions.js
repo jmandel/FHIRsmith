@@ -758,7 +758,7 @@ class SnomedExpressionParser {
     }
     const result = this.source.substring(start, this.cursor);
 
-    this.rule(result.length > 0, 'Concept not found (next char = "' + this.peekDisp() + '", in "' + this.source.substring(0, 200) + '")');
+    this.rule(result.length > 0, 'Concept not found (next char = "' + this.peekDisp() + '", in "' + this.sourceSnippet(200) + '")');
     return result;
   }
 
@@ -847,7 +847,7 @@ class SnomedExpressionParser {
    */
   fixed(c) {
     const success = this.gchar(c);
-    this.rule(success, 'Expected character "' + c + '" but found ' + this.peek());
+    this.rule(success, 'Expected character "' + c + '" but found ' + this.peekDisp());
     this.ws();
   }
 
@@ -881,13 +881,28 @@ class SnomedExpressionParser {
   }
 
   /**
-   * Get a display string for the current character
+   * Get a display string for the current character (preserving full Unicode code points)
    */
   peekDisp() {
     if (this.cursor >= this.source.length) {
       return '[n/a: overrun]';
     }
-    return this.source[this.cursor];
+    const cp = this.source.codePointAt(this.cursor);
+    return (cp !== undefined ? String.fromCodePoint(cp) : this.source[this.cursor]).toWellFormed();
+  }
+
+  /**
+   * Slice the source without splitting a trailing UTF-16 surrogate pair
+   */
+  sourceSnippet(maxLen) {
+    let s = this.source.length > maxLen ? this.source.substring(0, maxLen) : this.source;
+    if (s.length > 0) {
+      const last = s.charCodeAt(s.length - 1);
+      if (last >= 0xD800 && last <= 0xDBFF) {
+        s = s.substring(0, s.length - 1);
+      }
+    }
+    return s.toWellFormed();
   }
 
   /**
@@ -2529,6 +2544,13 @@ class SnomedExpressionServices {
    */
   renderExpression(source, option = SnomedServicesRenderOption.AsIs) {
     const parts = [];
+    // the definition status, which is part of what the expression means: <<< (subtype of) is
+    // always kept; === (equivalent to) is the default, so only as it was given (AsIs)
+    if (source.status === SnomedExpressionStatus.SubsumedBy) {
+      parts.push('<<<');
+    } else if (source.status === SnomedExpressionStatus.Equivalent && option === SnomedServicesRenderOption.AsIs) {
+      parts.push('===');
+    }
     this.renderExpressionParts(parts, source, option);
     return parts.join('');
   }

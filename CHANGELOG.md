@@ -5,29 +5,23 @@ All notable changes to Health Intersections FHIRsmith will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.13] - 2026-mm-dd
+## [1.1.3] - 2026-mm-dd
 
 ### Security
 
-- Packages are read with tar 8 (was 7, which has 16 high advisories, most of them ways for an archive's links to get out of the folder it is extracted into): the package manager (the tx module's packages) and the packages crawler, which read packages from elsewhere. A package is unzipped against the unpacked size limit as before, and a second layer of compression inside one is now refused
+- 
 
 ### Added
 
-- tx: `vsacCfg.enabled: false` - a server whose library names VSAC (`internal:vsac`) doesn't load it, and needs no API key: a library such as tx.fhir.org.yml can be used by a server without a VSAC account. Before, the server wouldn't start
+- 
 
 ### Changed
 
-- tx: `check-system-version` never influences which version of a code system is used (community decision on Zulip, Terminology Service Test Cases, check-system-version semantics): the version is chosen as if it weren't there - from the coding, the value set, `system-version`/`force-system-version`, or the default - and the operation fails (`VALUESET_VERSION_CHECK`) if that version doesn't match. Before, when nothing else named a version, the check's version was used. This includes the edition of an implicit SNOMED CT value set, and `$closure` tables. It is no longer echoed in expansion parameters. `check-valueset-version` is unchanged
-- tx-import: the sqlite-v2 importers (`loinc-v2`, `loinc-v2-classic`, `snomed-v2`, `snomed-v2-from-cache`, `rxnorm-v2`) take the classic importers' options: `-v, --version` for the release's version (`snomed-v2`'s was `--snomed-version`) and `-y, --yes` to replace an existing destination; without `-y` an existing destination is asked about. The earlier names (`--loinc-version`, `--rxnorm-version`, `--snomed-version`, `--overwrite`) still work. Documented in tx/importers/readme.md
+- 
 
 ### Fixed
 
-- tx: converting a ValueSet or CodeSystem to R3 treated the `generalizes` filter operator as one R3 doesn't have (a CodeSystem's was dropped, a ValueSet filter's put in the filter.op extension); STU3's filter-operator has it, as R4's does
-- tx: ValueSet and ConceptMap `getFHIRVersion()` and `getInfo().fhirVersion` gave the resource's own version, not the FHIR version it was read as; ConceptMap `getInfo()` failed outright; ValueSet `getCode()`/`hasCode()` without a version didn't find a code whose expansion entry has one
-- tests: the ValueSet, ConceptMap and NamingSystem library tests (tests/library/*.tests.js, 104 tests) were never run, as jest runs only *.test.js; renamed, and a test now fails when a file of tests is one jest won't run
-- tx: a request with no client side cache over uncachedMaxBodyMB, behind the cluster launcher, mostly got a 502 "the tx process did not answer (EPIPE)", not the 413 too-costly: the process answered and closed the connection with the body still coming. It now takes the rest of the body (without parsing it) and then answers (#461)
-- tx: a JSON Bundle (a search page, say) was made in one go: a search for CodeSystems, 200 a page, with no _summary or _elements, made a page of 89 MB and held the server for 3 seconds (tx.fhir.org). A Bundle is now made an entry at a time, letting other requests run between, and written out in its parts (with no ETag: it isn't hashed)
-- The shl module and the VSAC value set database turned on sqlite3's verbose mode, which is for the whole process: every query of every module (the XIG and packages on npm.fhir.org) then captured a stack trace and formatted its arguments, to make the stack of an error longer. It is no longer turned on
+- tx: a POST or PUT for a client side cache the process doesn't have (lost to a restart, closed, timed out) is answered (404 cache-id-unknown, saying which) before its body is read and parsed: after tx.fhir.org restarted, a client sent a 78,000 concept code system to a cache lost to the restart, and the server took 7 s reading it to say so
 
 ### Removed
 
@@ -36,6 +30,160 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Tx Conformance Statement
 
 (paste)
+
+## [1.1.2] - 2026-12-07
+
+### Added
+
+- Server tracker: every server posts its FHIRsmith version, host name, the names of its modules, its request rate and `server.administratorEmail` (if set - solely so the FHIRsmith team can contact the administrator about operational or security problems) to https://www.healthintersections.com.au/tracker an hour after startup and then daily. `"tracker": {"post": false}` in config.json turns this off (see CONFIGURATION.md, "Server tracker"). Development copies - a hostName of localhost, 127.0.0.1, local.fhir.org or the like - never post
+- `tracker` module: receives those posts, and lists the servers heard from in the last two days, at `/tracker`. The administrators' email addresses are shown only to administrators logged in to the tracker's server
+- xig: the login pages say that the whole XIG can be downloaded once, as one SQLite database (https://fhir.org/guides/stats/xig.db, no login needed), with its main tables and an example query, rather than paged through at /xig; software told to log in gets the same as text. The footer's "XIG built as of" links to the download. Any module can add such a note for its pages (`auth.addLoginNote`)
+
+### Changed
+
+- TerminologyCapabilities lists only the code systems (and versions) that the server supports, i.e. can `$validate-code` against: CodeSystem resources with content `complete` or `fragment`, and code systems with a native provider. `not-present` stubs, examples and supplements are no longer listed. `codeSystem.content` is the best content of the versions listed
+- Registry and ecosystem resolution: a server that lists a code system in its TerminologyCapabilities supports it, whatever content it reports (as Ontoserver means it). Candidates are no longer passed over for reporting `not-present`; a candidate with only a `fragment` comes after the others
+
+### Fixed
+
+- `$validate-code` on a CodeableConcept with codings from several code systems the server doesn't know reports all of them - an issue at each coding's system and an `x-caused-by-unknown-system` for each system - not just the first (CodeSystem and ValueSet `$validate-code`; reported by the Ontoserver team)
+- CodeSystem `$validate-code` on a CodeableConcept, with no `url`: the code system is that of the first coding whose system is known, not always the first coding's. A CodeableConcept with a valid coding was invalid if an unknown-system coding came before it
+- tx: an expansion that includes a code system with a grammar (`urn:ietf:bcp:47`) has infinite members, so it has no total, even when the value set's other includes can be counted (#488)
+- NDC: an include with a `category` filter and `code-type = 11-digit` lists the category's packages in their 11 digit form, whichever filter comes first - the filters are now one query (#484); and the whole code system can be expanded: its products, then its packages (#485)
+- UNII: the whole code system can be expanded, and the total is the number of UNII codes, with or without `count` (#487)
+- CPT: `$validate-code` of an expression (a code with modifiers) against a value set with the filter `modified = true` parses the code as an expression and checks it against the filter, instead of looking for it in the list of codes (#486)
+- OMOP: a concept with an `invalid_reason` of D (deleted) or U (replaced by an update) is inactive (#475)
+- VCL: an empty regex (`property/""`) is a parse error, as an empty quoted code or value is
+- FHIRPath type checking: a System.Quantity's `value` is a Decimal and its `unit` a String
+- Cluster: a request whose client went before the process began its answer was counted as the process failing to answer it (a 502 in the daily report), and the launcher wrote a 502 to the client that had gone. It's now counted apart - the report says how many requests' clients went before the answer began, as not failures - and nothing is written. A real 502 is counted by how the request to the process failed (`ECONNRESET`, `EPIPE`...), which the report gives, and is in the launcher's log with the request (up to 10 a minute)
+
+### Tx Conformance Statement
+
+FHIRsmith v1.1.2 passed all 6586 HL7 terminology service tests (modes tx.fhir.org+omop+general+snomed+mimetypes+icd-11+icf+closure+loinc, tests v1.12.1-SNAPSHOT, runner v7.0.9)
+
+## [1.1.1] - 2026-12-06
+
+### Security
+
+- GitHub workflows: the published install check, and the release's call of it, run with read-only access to the repository
+
+### Added
+
+- ips: documents are signed and their signatures checked (`ips/signatures.js`, `sign()` and `verify()`), as https://build.fhir.org/signatures.html has it and core's validator and the IG publisher do it: a Provenance entry targeting `#/` with a detached JWS over the `#document` canonical JSON (RFC 8785). The user signs (Review Signature) and the system counter-signs (Source Signature, targeting the user's Provenance as well); keys EC P-256/P-384, Ed25519 and RSA; existing signatures are kept. Signature.targetFormat quotes the canonicalization URL (RFC 9110); each signer's agent.type has the provenance-participant-type role too (verifier for the user, custodian for the system). An Ed25519 key signs with alg Ed25519 (RFC 9864), not the deprecated EdDSA, which verify() still accepts, with a note. Unlike core (to be fixed there), signing Provenances' entries are left out of what is signed entirely
+
+### Changed
+
+- ips: the PDF download (source view and the editors) was empty - jsPDF drew the document where its off-screen holder was (left: -10000px), off the page. The holder now sits at the origin inside a zero-size clipping wrapper
+- tx: `$translate` from a SNOMED CT edition to an edition it depends on names the release depended on only when this server holds it; otherwise it names the edition alone (codes of a release the server doesn't have couldn't be checked by anyone asking it about them)
+- ips: the terminology check treats a `false` the server gives because it doesn't know the code system or version (`x-unknown-system`, `x-caused-by-unknown-system`) as could not say (?), with the server's message, not as not in
+- ips: the Translation and Terminology tabs are one Terminology tab. The translation summary sits at the top with the "Only concepts with a problem" filter; each concept has a Path (wrapping at the dots), its Contents, a Status (ok, warning, error or ?, after translation, with translated, no translation or translation failed where translation did something) and the translation's Details. Old `?view=translation` links land on it
+- packages: the database is read and written through node:sqlite (library/sql/node-sqlite.js), not sqlite3. Searches and lists (the catalog, searches, `/updates`, `/broken`, the totals) read through connections on worker threads (`readConnections`, as before); the crawler, the download counts and the npm signatures write through one connection on a worker thread of its own, so a COMMIT, or a wait for another's lock, doesn't hold the event loop; reads of a row or a few (a package's versions, a signature) are done on the server's thread. `SqliteWorkerPool.transaction()` holds a worker's connection for a transaction across awaits (the crawler's), and BLOBs are read as Buffers, as sqlite3 gave them
+- tx: a client may not send, as a tx-resource (or as the operation's codeSystem, or into a client side cache), a code system this server supports itself - one it has a provider of its own for (LOINC, SNOMED CT, UCUM...), one from fhir.tx.support, or one listed in the new `modules.tx.specialCodeSystems` - unless it is logged in with the new tx role `upload-special-code-systems`, which an administrator gives: anyone else gets 403 forbidden (`TX_SPECIAL_CODE_SYSTEM_SENT`), which says to leave it out (the server uses its own), or to ask the server's administrator. Clients were sending all of LOINC from a national package, and the ISO 11073 code system with every new cache, which then took the place of the server's (tx.fhir.org, 2026-12). The IG Publisher sends tx.fhir.org a token for the IGs listed in the IG registry's igs-with-special-codesystems.json
+- The tx module needs `server.administratorEmail`, the email address of the server's administrator (the server doesn't start without it, and `--check` says so): a client refused for sending a code system the server supports itself is told to ask there. **Add it to the configuration before upgrading**
+- FHIRsmith no longer uses the sqlite3 or better-sqlite3 packages: every database is read and written through `node:sqlite` (built into Node), through `library/sql/node-sqlite.js` (and `library/sql/better-sqlite3.js`, a synchronous adapter with better-sqlite3's API). The code system providers (LOINC, NDC, UNII, ICD-11, OMOP, CPT), the VSAC and package value set databases, the concept map database and the rest module's databases answer requests from worker threads of their own (`SqliteWorkerPool`), so a query doesn't hold the event loop; the importers work synchronously. What is stored is unchanged
+- The native roaring addon is replaced by roaring-js (JavaScript, no dependencies). With sqlite3 and better-sqlite3 gone too, an install builds nothing and runs no install scripts: `npm install -g fhirsmith` is all it takes (with npm 12 as well), the Docker image has no build stage (python3, make, g++), and tar 7 and the tar adapter in vendor/ are gone. `engines` asks for Node 24 or later again
+- Dependencies no longer used are gone: winston, winston-daily-rotate-file and fs-extra (and, from the development dependencies, @types/jest, eslint-plugin-promise, jest-environment-node and mock-fs)
+
+### Fixed
+
+- VCL: checking that a nested implicit value set has a system (when there's no default system) is worked out once for each node, not by walking the subtree again at each level (quadratic in the depth). This follows core
+- FHIRPath type checking: an arithmetic operator (`+ - * / div mod &`) whose operands can't go together for any of their possible types is an error (`1 + 'a'`, `'a' - 'b'`, `true * 2`, a HumanName + 1), and Quantity arithmetic (with a Quantity, or a plain number) is typed System.Quantity. An operand of an abstract or unknown type is never an error. This follows core
+- FHIRPath parser: an expression nested more than 100 deep, or with more than 1000 operators (or `.`s) in a row, is a parse error. It ran the stack out instead (a RangeError), in the fhirpath.js grammar it parses with. The limits are core's, and the fhir-test-cases `hacker` group's deep expressions expect them
+- FHIRPath type checking: type names in `is`, `as` and `ofType` are resolved as FHIRPath says, in every version - an unqualified name is a FHIR type if there is one, else a System type (`String` is System.String, `Quantity` is FHIR.Quantity), and names are case sensitive. R4 and earlier no longer match type names whatever their case; `fhirPathTypesCaseInsensitive` (off by default, and discouraged) does that, for FHIR type names only. This follows core
+- tx: codes from a sqlite-v2 file (`snomed-v2`, `loinc-v2`, `rxnorm-v2`) link where the other providers' do - SNOMED CT to snomed.info (in the edition, where snomed.info knows it), LOINC to loinc.org, RxNorm to RxNav - not to `$lookup` on the server. The SNOMED CT links are made in one place for both engines (`tx/sct/editions.js` `snomedCodeLink`)
+- The 1.1.0 npm package didn't include `ips/vendor/` (the IPS export libraries the server loads at startup): `.npmignore` had an unanchored `vendor/`
+- `npm install -g fhirsmith` with npm 12 left sqlite3, better-sqlite3 and roaring without their native binary (any FHIRsmith version): npm 12 doesn't run the install scripts of dependencies unless they are allowed, and for a global install it doesn't read the `allowScripts` in our package.json. None of them is a dependency now (see Changed), so nothing needs to be allowed; the published install check installs with a plain `npm install -g`
+- tx: a package's concept map and value set caches (`.conceptmaps-2.db`, `.valuesets-2.db`) record the version of what they hold (`tx/library/package-cache-version.js`), and one made by an earlier version is rebuilt: a server upgraded in place went on serving what the old code had converted (the R4 -> R5 ConceptMap conversion fix in 1.1.0: 86 of 93 `product` entries, not 93). The existing caches have no version, so they are all rebuilt once
+- tx: a Coding or CodeableConcept whose elements aren't what FHIR JSON says they are (a `code` that is a number, a `coding` that isn't an array) is a 400 (`TX_PARAM_INVALID_VALUE`), as for a top-level value - it was accepted and echoed back. In `$batch-validate-code` validation entries too
+- tx: `$closure` works out the displays of the concepts added as `$lookup` does: the preferred designation in the languages asked for (`displayLanguage`, else Accept-Language), from the code system and the supplements the table was set up with (`useSupplement`); the supplements weren't used
+- The daily npm audit read what is installed without letting anything else run: a global install (npm.fhir.org) has no lock file, so it read every package.json under node_modules. It now reads them asynchronously, and only once, as what is installed doesn't change while the server runs
+- tx: stored expansions: a `system-version` (or `force-` / `check-system-version`) for a code system a value set's stored expansion has nothing from - the context's SNOMED CT version, on a value set of LOINC codes - no longer stops the stored expansion being used
+- cluster.js: a failure while stopping is reported, and the launcher exits with 1 (it was an unhandled rejection)
+- Web crawlers following the *Login* links made a login session for every page they fetched (npm.fhir.org, 2026-12: 30,000 a day, mostly Baiduspider): the login, forgotten password and password link forms kept their CSRF token in a session, and starting a GitHub or Google login kept its state there. Those are now in signed cookies (`fhirsmith.pre`, `fhirsmith.oauth`), and a session is saved only when someone logs in. The links to the login pages say `rel="nofollow"`
+- The daily clean-up of expired login sessions deleted them in one statement with nothing else running, and with no index to find them by: on npm.fhir.org that held the server for 2-3s every day. The `expired` column is now indexed, and they are deleted 500 at a time, letting other work run between
+- SNOMED CT ECL: an attribute with any value (`363714003 = *`) gathered every concept in the edition into a set to look values up in, reading each concept's record to do it; several such expansions at once held tx.fhir.org for up to 12s. Any value now needs no set, and listing every concept (for `*` as the focus) no longer reads each record
+
+### Removed
+
+- tx: the `rxnorm` library source type, its provider (`tx/cs/cs-rxnorm.js`, which also held an NCI Metathesaurus provider that nothing loaded) and its importer (`tx-import rxnorm`): RxNorm is served from a sqlite-v2 file - import the release with `tx-import rxnorm-v2`, and load it with `rxnorm-v2:<file>`. A library that still has an `rxnorm:` source fails at startup with a message saying so, and the configuration check (`--check`) reports it. The sqlite-v2 RxNorm tests that compared it with the old provider now compare it with the old provider's answers, recorded before it was removed (`tests/data/rxnorm-v1-answers.json`)
+
+### Tx Conformance Statement
+
+FHIRsmith v1.1.1 passed all 6529 HL7 terminology service tests (modes tx.fhir.org+omop+general+snomed+mimetypes+icd-11+icf+closure+loinc, tests v1.12.0, runner v7.0.9)
+
+## [1.1.0] - 2026-12-04
+
+### Security
+
+- Packages are read with tar 8 (was 7, which has 16 high advisories, most of them ways for an archive's links to get out of the folder it is extracted into): the package manager (the tx module's packages) and the packages crawler, which read packages from elsewhere. A package is unzipped against the unpacked size limit as before, and a second layer of compression inside one is now refused
+- A clone (`npm install`, `npm ci`) and the Docker image no longer install tar 7. sqlite3, node-gyp and @mapbox/node-pre-gyp (under roaring) each ask for tar 7, which they use while installing to unpack a prebuilt binary, the Node headers or the SQLite source, and none has a release on tar 8. package.json `overrides` now gives them tar 8, through a small adapter for the two calls tar 8 changed (vendor/README.md). The tar advisories are gone from audit-allowlist.json. npm doesn't apply a package's `overrides` when the package is installed from the registry, so `npm install fhirsmith` still gets tar 7 under those three until they move to tar 8; the pipeline's audit of a published install accepts that, in audit-allowlist-published.json
+
+### Added
+
+- tx: support for a new common sqlite format for large code systems such as SNOMED CT, LOINC and RxNorm
+- tx: the `generalizes` filter on a code system resource (the code and its ancestors)
+- tx: `vsacCfg.enabled: false` - a server whose library names VSAC (`internal:vsac`) doesn't load it, and needs no API key: a library such as tx.fhir.org.yml can be used by a server without a VSAC account. Before, the server wouldn't start
+- tx: modifier extensions: a resource or parameter with a modifier extension the server doesn't understand can't be used, wherever it is - on a value set, code system, supplement or concept map, or any element in one, or on a parameter or a part of one - whether or not the operation reads that element: a 422 (400 for a parameter) whose issue says where. The Java convertors' equivalence modifier on a concept map is understood
+- tx: stored expansions: a value set's own expansion (`ValueSet.expansion`) is used when its compose can't be (there isn't one, or a code system it includes isn't available), as an expansion made with the parameters it records. `count`, `offset`, `filter`, `activeOnly`, `excludeNotForUI` and `excludeNested` are applied to it; the display language, designations, properties, code system versions and supplements must match what it was made with, and so must a filter, or it is refused (`VALUESET_STORED_EXPANSION_*`). The same for an import of such a value set, and for `$validate-code`, where only what decides membership must match. A stored expansion sent as R4 or R3 has its properties, `next` and `additionalUse` lifted out of the extensions
+- tx: implicit VCL value sets: `http://fhir.org/VCL?v1={VCL}` is the value set the expression is, for `$expand` and `$validate-code` by url and as an `include.valueSet` - which is how the VCL parser now writes a sub-expression that one include can't hold (an exclusion inside a union, say)
+- tx: `ValueSet/$compare` by GET (`thisUrl` and `otherUrl` at the type level, `otherUrl` on an instance)
+- tx: supplement properties for every provider (LOINC, SNOMED CT and the rest, not only CodeSystem resources): `$expand` and `$lookup` report a supplement's properties with the uri it defines, alongside the code system's own
+- tx: an R3 code system's `codesystem-subsumes` is converted to a declared `child` property, so its hierarchy is used for subsumption; a `child exists` filter works with or without a declared child property
+- tx-import: `loinc --languages cs,fr,de` imports only the language variants asked for; a variant that isn't in the release fails before the import starts (PR #445)
+- tx: the HTML view of a resource shows its tags and security labels, linked to the code where the server knows it
+
+### Changed
+
+- npm versions that only run the install scripts a project approves (npm 12, and recent npm 11) left sqlite3, better-sqlite3 and roaring without their native binary after `npm install`, with no error. package.json `allowScripts` now approves those three, and bcrypt (which comes with binaries for the usual platforms, and builds from source elsewhere)
+- package.json `engines` asks for Node 24, not 24 or later: on Node 26 roaring 2.7.0 has no prebuilt binary and does not compile, and as an optional dependency it is left out without an error, so the sqlite-v2 providers cannot load
+- tx: the `cache-id` parameter is refused, wherever it is (a parameter, a part, a `$batch-validate-code` validation entry, the query): a 400 (`TX_PARAM_CACHE_ID_WITHDRAWN`) that says to start a cache with `$cache-control` and send its id in the `X-Cache-Id` header. The tx-ecosystem IG withdrew it (servers SHOULD NOT accept it); `$batch-validate-code` ignored it, so a bad cache-id went unnoticed. Clients from before June 2026 that send it already got 404 cache-id-unknown, as the server issues the ids
+- tx: a media type (`urn:ietf:bcp:13`) is valid only if it follows the grammar of RFC 9110 section 8.3.1 / RFC 2045: a parameter with no name or no value, an unclosed quoted string, a value that isn't a token or a quoted string (an unquoted URI, say), and whitespace around the `/` or `=` or at the ends are invalid, and the issue says where (`MIMETYPE_INVALID`). A `;` in a quoted value is part of the value (it split the parameter, and broke the normal form)
+- tx: `$subsumes` on a code system whose `hierarchyMeaning` is not is-a (part-of, grouped-by, classified-with) is refused (422, `SUBSUMPTION_CS_HIERARCHY_MEANING`), as core's: its hierarchy doesn't describe subsumption. `$closure` finds no subsumption in it
+- tx: a display for a code with no display, only other designations (a synonym), that is none of them: the message says there is no known display, and names the designations (`NO_KNOWN_DISPLAY`), on every path. It was a warning with a garbled message ("one of 0 choices: ")
+- tx: SNOMED CT ECL: an exclusion has one expression on each side, so `A MINUS B MINUS C` needs brackets (it was accepted); `<<125605004.363698007` (a dotted attribute with no spaces) is accepted - a number with a decimal point is only read as one after `#`
+- tx: `check-system-version` never influences which version of a code system is used (community decision on Zulip, Terminology Service Test Cases, check-system-version semantics): the version is chosen as if it weren't there - from the coding, the value set, `system-version`/`force-system-version`, or the default - and the operation fails (`VALUESET_VERSION_CHECK`) if that version doesn't match. Before, when nothing else named a version, the check's version was used. This includes the edition of an implicit SNOMED CT value set, and `$closure` tables. It is no longer echoed in expansion parameters. `check-valueset-version` is unchanged
+- tx: the VCL parser is rewritten to follow the grammar, and checked against the shared VCL test cases (fhir-test-cases `vcl/vcl-tests.json`, which core's parser runs too). Large expressions - long unions and intersections of codes or filters, nested ones, ones across many systems - take linear time; nested filter lists (`{...}`) count towards the nesting limit
+- tx: UCUM: complexity limits on a unit (exponents, components, terms, nesting), and multiplying long digit strings uses BigInt (`Ym30.Ym30` took cubic time). No unit at all is unity in arithmetic, but not a valid code
+- tx: `$translate` reports `match.product` as each version has it: attribute and value[x] for R5, element and concept for R4 and R3
+- tx.fhir.org.yml: RxNorm is loaded from a sqlite-v2 file (`rxnorm-v2:`); config-check knows the `snomed-v2`, `loinc-v2` and `rxnorm-v2` source types
+- publisher, shl and extension-tracker use `node:sqlite` (built into Node), through `library/sql/node-sqlite.js`, not the sqlite3 package - the start of moving off it. What they store is unchanged
+- tx: RxNorm keeps the codes it has looked up (most recently used), so a later provider in the same request doesn't ask the database again
+- tx: the text index store starts again if its database is damaged (the machine stopped part way through a write, or its -wal was lost), or an index's build didn't finish: it is only a cache
+- rest: the module has a paragraph in the daily report: each endpoint's reads, searches, writes and transactions
+- library: FHIRPath: `toDate()`, and Java's function codes (`convertsToTime`, not `isTime`); the R4 <-> R6 convertors follow the Java convertors' latest changes
+- tx-import: the sqlite-v2 importers (`loinc-v2`, `loinc-v2-classic`, `snomed-v2`, `snomed-v2-from-cache`, `rxnorm-v2`) take the classic importers' options: `-v, --version` for the release's version (`snomed-v2`'s was `--snomed-version`) and `-y, --yes` to replace an existing destination; without `-y` an existing destination is asked about. The earlier names (`--loinc-version`, `--rxnorm-version`, `--snomed-version`, `--overwrite`) still work. Documented in tx/importers/readme.md
+
+### Fixed
+
+- tx: a parameter whose value isn't what its value[x] says (`valueInteger: "x"`), or a known parameter with a value of the wrong kind (a `url` as a valueInteger), is a 400 (`TX_PARAM_INVALID_VALUE`, `TX_PARAM_WRONG_TYPE`), in the body or the query; it crashed, or echoed the invalid content back
+- tx: a `system-version` (etc.) rule that isn't url|version is a 400 that says so (`TX_PARAM_VERSION_RULE_INVALID`)
+- tx: `$expand` gave valueset-unclosed (0..1) and its reason once for each include that made the expansion unclosed (two includes of a fragment, say); now once, with the reasons together
+- tx: SNOMED CT ECL `R 116680003 |Is a| = X` (reversed is-a: X's parents) matched nothing; is-a is an attribute in either direction. In sqlite-v2 files, a wildcard attribute (`* : * = X`) and `<< 246061005` include is-a, as in cs-snomed.js
+- tx: SNOMED CT: a single concept written as an expression (`64572001 |Disease|`, `===64572001`) had no normal form (no `normalized-code`); it is the concept id. `<<<` (a subtype of) is kept in the normal form, of a simple expression and of a refined one (it was dropped)
+- tx: SNOMED CT `$lookup` of a post-coordinated expression gave the refinement's attributes as properties when other properties were asked for; now only when they are asked for, or no property is
+- tx: a designation whose use is `designation-usage#display` is a display: it is among the valid displays a wrong display is told about
+- tx: a code that isn't in a fragment code system with no version said version 'null' (`UNKNOWN_CODE_IN_FRAGMENT_NO_VERSION`)
+- tx: UCUM's unit `1`: a wrong display listed '1' (en) twice
+- tx: a code system version that is known but can't be used for codes (content example or not-present) was listed among the valid versions when it was the one asked for; it is still listed, and says so (`CODESYSTEM_VERSION_NOT_USABLE`)
+- tx: `$expand` with more than one version of a code system: the codes of an imported value set had no version, the others did
+- tx: `count=0` totals with `activeOnly` or `excludeNotForUI` counted the codes the expansion would leave out (inactive, abstract), and a code that two includes both bring in twice; the totals are now the size of the expansion they stand for, for every provider (A9)
+- tx: `activeOnly` with a text filter kept a code marked inactive by the `inactive` property (not by status), in a full expansion, a page, or `count=0` (A10)
+- tx: `$expand` didn't report the issues of the value sets it imports (an unknown code in the import, say); it now does, and an issue it finds itself is reported once (A11)
+- tx: `$lookup` parent and child descriptions are in the language asked for, by `displayLanguage` as well as `Accept-Language`, and from the supplements in use, as the display is (A13, A14). A designation with no language, in a supplement with no language, is not taken to be in the language asked for
+- tx: OMOP `$lookup`: the `valid-start-date` and `valid-end-date` values are `valueDateTime`, not `valueDate`, which a `$lookup` property can't have (A6)
+- tx: `$subsumes` wrote the issue code `not found` (with a space), so its OperationOutcome wasn't valid FHIR; every issue code the server writes is now an IssueType, checked by a test of the source (A7)
+- tx: a filter value that should be true or false, or that a media type filter can't use, was a server error (500); it is a 422 (invalid)
+- tx: the products of an unmatched target in a concept map were lost in the conversion through R5 (A3)
+- tx: converting a ValueSet or CodeSystem to R3 treated the `generalizes` filter operator as one R3 doesn't have (a CodeSystem's was dropped, a ValueSet filter's put in the filter.op extension); STU3's filter-operator has it, as R4's does
+- tx: ValueSet and ConceptMap `getFHIRVersion()` and `getInfo().fhirVersion` gave the resource's own version, not the FHIR version it was read as; ConceptMap `getInfo()` failed outright; ValueSet `getCode()`/`hasCode()` without a version didn't find a code whose expansion entry has one
+- tx: a request with no client side cache over uncachedMaxBodyMB, behind the cluster launcher, mostly got a 502 "the tx process did not answer (EPIPE)", not the 413 too-costly: the process answered and closed the connection with the body still coming. It now takes the rest of the body (without parsing it) and then answers (#461)
+- tx: a JSON Bundle (a search page, say) was made in one go: a search for CodeSystems, 200 a page, with no _summary or _elements, made a page of 89 MB and held the server for 3 seconds (tx.fhir.org). A Bundle is now made an entry at a time, letting other requests run between, and written out in its parts (with no ETag: it isn't hashed)
+- tests: the ValueSet, ConceptMap and NamingSystem library tests (tests/library/*.tests.js, 104 tests) were never run, as jest runs only *.test.js; renamed, and a test now fails when a file of tests is one jest won't run
+- The shl module and the VSAC value set database turned on sqlite3's verbose mode, which is for the whole process: every query of every module (the XIG and packages on npm.fhir.org) then captured a stack trace and formatted its arguments, to make the stack of an error longer. It is no longer turned on
+
+### Tx Conformance Statement
+
+FHIRsmith v1.1.0 passed all 6529 HL7 terminology service tests (modes tx.fhir.org+omop+general+snomed+mimetypes+icd-11+icf+closure+loinc, tests v1.12.0, runner v7.0.9)
 
 ## [1.0.12] - 2026-12-01
 

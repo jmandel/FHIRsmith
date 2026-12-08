@@ -1,6 +1,6 @@
-const sqlite3 = require('sqlite3').verbose();
 const fs = require('fs');
 const path = require('path');
+const { SqliteDatabase } = require('../../library/sql/node-sqlite');
 const { NdcDataMigrator } = require('../../tx/importers/import-ndc.module');
 const { NdcServices, NdcServicesFactory, NdcConcept } = require('../../tx/cs/cs-ndc');
 const { OperationContext } = require('../../tx/operation-context');
@@ -53,7 +53,7 @@ describe('NDC Module Import', () => {
 
   test('should have all expected tables with data', async () => {
     // Open database connection
-    const db = new sqlite3.Database(testDbPath);
+    const db = new SqliteDatabase(testDbPath, { readOnly: true });
 
     try {
       // Define expected tables and their minimum expected record counts
@@ -69,214 +69,137 @@ describe('NDC Module Import', () => {
 
       // Check each table
       for (const table of expectedTables) {
-        const count = await getTableCount(db, table.name);
+        const count = getTableCount(db, table.name);
 
         expect(count).toBeGreaterThanOrEqual(table.minRecords);
       }
 
       // Verify version table has correct version
-      const version = await getVersion(db);
+      const version = getVersion(db);
       expect(version).toBe('20250711');
       // (`✓ Version: ${version}`);
 
       // Verify data integrity - packages should reference valid products
-      const orphanedPackages = await getOrphanedPackagesCount(db);
+      const orphanedPackages = getOrphanedPackagesCount(db);
       expect(orphanedPackages).toBe(0);
       // (`✓ No orphaned packages found`);
 
       // Verify lookup table integrity
-      const productTypesUsed = await getUsedLookupCount(db, 'NDCProducts', 'Type', 'NDCProductTypes');
+      const productTypesUsed = getUsedLookupCount(db, 'NDCProducts', 'Type', 'NDCProductTypes');
       expect(productTypesUsed).toBeGreaterThan(0);
       // (`✓ Product types properly linked: ${productTypesUsed} used`);
 
-      const organizationsUsed = await getUsedLookupCount(db, 'NDCProducts', 'Company', 'NDCOrganizations');
+      const organizationsUsed = getUsedLookupCount(db, 'NDCProducts', 'Company', 'NDCOrganizations');
       expect(organizationsUsed).toBeGreaterThan(0);
       // (`✓ Organizations properly linked: ${organizationsUsed} used`);
 
     } finally {
       // Close database connection
-      await closeDatabase(db);
+      db.close();
     }
   });
 
   test('should have valid NDC code formats', async () => {
-    const db = new sqlite3.Database(testDbPath);
+    const db = new SqliteDatabase(testDbPath, { readOnly: true });
 
     try {
       // Note: NDC codes can be in FDA format (with dashes, 10-digit) or CMS format (no dashes, 11-digit)
       // We check for reasonable length rather than strict format since both are valid
 
       // Check product codes are reasonable length (8-15 chars to allow for dashes)
-      const invalidProductCodes = await getInvalidCodes(db, 'NDCProducts', 'Code', 15);
+      const invalidProductCodes = getInvalidCodes(db, 'NDCProducts', 'Code', 15);
       expect(invalidProductCodes).toBe(0);
       // (`✓ All product codes are reasonable length`);
 
       // Check package codes are reasonable length (8-15 chars to allow for dashes)
-      const invalidPackageCodes = await getInvalidCodes(db, 'NDCPackages', 'Code', 15);
+      const invalidPackageCodes = getInvalidCodes(db, 'NDCPackages', 'Code', 15);
       expect(invalidPackageCodes).toBe(0);
       // (`✓ All package codes are reasonable length`);
 
     } finally {
-      await closeDatabase(db);
+      db.close();
     }
   });
 
   test('should have reasonable data distribution', async () => {
-    const db = new sqlite3.Database(testDbPath);
+    const db = new SqliteDatabase(testDbPath, { readOnly: true });
 
     try {
       // Check that we have both active and potentially inactive products
-      const activeProducts = await getActiveCount(db, 'NDCProducts');
-      const totalProducts = await getTableCount(db, 'NDCProducts');
+      const activeProducts = getActiveCount(db, 'NDCProducts');
+      const totalProducts = getTableCount(db, 'NDCProducts');
 
       expect(activeProducts).toBeGreaterThan(0);
       expect(totalProducts).toBeGreaterThanOrEqual(activeProducts);
       // (`✓ Products: ${activeProducts} active out of ${totalProducts} total`);
 
       // Check that we have both active and potentially inactive packages
-      const activePackages = await getActiveCount(db, 'NDCPackages');
-      const totalPackages = await getTableCount(db, 'NDCPackages');
+      const activePackages = getActiveCount(db, 'NDCPackages');
+      const totalPackages = getTableCount(db, 'NDCPackages');
 
       expect(activePackages).toBeGreaterThan(0);
       expect(totalPackages).toBeGreaterThanOrEqual(activePackages);
       // (`✓ Packages: ${activePackages} active out of ${totalPackages} total`);
 
       // Check that we have some products with trade names
-      const productsWithTradeNames = await getProductsWithTradeNames(db);
+      const productsWithTradeNames = getProductsWithTradeNames(db);
       expect(productsWithTradeNames).toBeGreaterThan(0);
       // (`✓ Products with trade names: ${productsWithTradeNames}`);
 
     } finally {
-      await closeDatabase(db);
+      db.close();
     }
   });
 });
 
 // Helper functions for database queries
 function getTableCount(db, tableName) {
-  return new Promise((resolve, reject) => {
-    db.get(`SELECT COUNT(*) as count FROM ${tableName}`, (err, row) => {
-      if (err) reject(err);
-      else resolve(row.count);
-    });
-  });
+  return db.get(`SELECT COUNT(*) as count FROM ${tableName}`).count;
 }
 
 function getVersion(db) {
-  return new Promise((resolve, reject) => {
-    db.get('SELECT Version FROM NDCVersion LIMIT 1', (err, row) => {
-      if (err) reject(err);
-      else resolve(row ? row.Version : null);
-    });
-  });
+  const row = db.get('SELECT Version FROM NDCVersion LIMIT 1');
+  return row ? row.Version : null;
 }
 
 function getOrphanedPackagesCount(db) {
-  return new Promise((resolve, reject) => {
-    db.get(`
+  return db.get(`
         SELECT COUNT(*) as count
         FROM NDCPackages p
             LEFT JOIN NDCProducts pr ON p.ProductKey = pr.NDCKey
         WHERE pr.NDCKey IS NULL
-    `, (err, row) => {
-      if (err) reject(err);
-      else resolve(row.count);
-    });
-  });
+    `).count;
 }
 
 function getUsedLookupCount(db, mainTable, foreignKeyColumn, lookupTable) {
-  return new Promise((resolve, reject) => {
-    db.get(`
+  return db.get(`
         SELECT COUNT(DISTINCT m.${foreignKeyColumn}) as count
         FROM ${mainTable} m
             INNER JOIN ${lookupTable} l ON m.${foreignKeyColumn} = l.NDCKey
-    `, (err, row) => {
-      if (err) reject(err);
-      else resolve(row.count);
-    });
-  });
+    `).count;
 }
 
 function getInvalidCodes(db, tableName, codeColumn, maxLength) {
-  return new Promise((resolve, reject) => {
-    db.get(`
+  return db.get(`
         SELECT COUNT(*) as count
         FROM ${tableName}
         WHERE ${codeColumn} = ''
            OR ${codeColumn} IS NULL
            OR LENGTH(${codeColumn}) > ${maxLength}
            OR LENGTH(${codeColumn}) < 8
-    `, (err, row) => {
-      if (err) reject(err);
-      else resolve(row.count);
-    });
-  });
+    `).count;
 }
 
-// function getValidNdcFormatCount(db) {
-//   return new Promise((resolve, reject) => {
-//     db.get(`
-//         SELECT COUNT(*) as count
-//         FROM NDCProducts
-//         WHERE (
-//         -- FDA format with dashes: 4-4-2, 5-3-2, 5-4-1, 6-3-2, 6-4-1
-//             (Code GLOB '*-*-*' AND LENGTH(Code) BETWEEN 8 AND 13) OR
-//         -- CMS format without dashes: 11 digits
-//             (Code NOT LIKE '%-%' AND LENGTH(Code) = 11 AND Code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]')
-//             )
-//     `, (err, row) => {
-//       if (err) reject(err);
-//       else resolve(row.count);
-//     });
-//   });
-// }
-
-// function getInvalidCode11s(db) {
-//   return new Promise((resolve, reject) => {
-//     db.get(`
-//         SELECT COUNT(*) as count
-//         FROM NDCPackages
-//         WHERE LENGTH(Code11) != 11
-//            OR Code11 GLOB '*[^0-9]*'
-//            OR Code11 = ''
-//            OR Code11 IS NULL
-//     `, (err, row) => {
-//       if (err) reject(err);
-//       else resolve(row.count);
-//     });
-//   });
-// }
-
 function getActiveCount(db, tableName) {
-  return new Promise((resolve, reject) => {
-    db.get(`SELECT COUNT(*) as count FROM ${tableName} WHERE Active = 1`, (err, row) => {
-      if (err) reject(err);
-      else resolve(row.count);
-    });
-  });
+  return db.get(`SELECT COUNT(*) as count FROM ${tableName} WHERE Active = 1`).count;
 }
 
 function getProductsWithTradeNames(db) {
-  return new Promise((resolve, reject) => {
-    db.get(`
+  return db.get(`
       SELECT COUNT(*) as count 
       FROM NDCProducts 
       WHERE TradeName != '' AND TradeName IS NOT NULL
-    `, (err, row) => {
-      if (err) reject(err);
-      else resolve(row.count);
-    });
-  });
-}
-
-function closeDatabase(db) {
-  return new Promise((resolve) => {
-    db.close((err) => {
-      if (err) console.warn('Error closing database:', err);
-      resolve();
-    });
-  });
+    `).count;
 }
 
 describe('NDC Provider', () => {
@@ -682,6 +605,94 @@ describe('NDC Provider', () => {
 
       expect(count).toBeGreaterThan(0);
       // (`✓ Iterated ${count} product concepts`);
+    });
+  });
+
+  describe('Combined filters (#484)', () => {
+    async function walk(set) {
+      const codes = [];
+      let c = await provider.filterConcept(null, set);
+      while (c) {
+        codes.push(c);
+        c = await provider.filterConcept(null, set);
+      }
+      return codes;
+    }
+
+    async function bla11() {
+      const db = new SqliteDatabase(testDbPath, { readOnly: true });
+      try {
+        return db.all(`SELECT pkg.Code11 FROM NDCPackages pkg JOIN NDCProducts p ON pkg.ProductKey = p.NDCKey
+          WHERE p.Category = 'BLA' ORDER BY pkg.NDCKey`).map(r => r.Code11);
+      } finally {
+        db.close();
+      }
+    }
+
+    test.each([
+      ['category first', [['category', 'BLA'], ['code-type', '11-digit']]],
+      ['code-type first', [['code-type', '11-digit'], ['category', 'BLA']]]
+    ])('category and 11-digit, %s: the 11 digit codes of the category\'s packages', async (name, filters) => {
+      const ctxt = await provider.getPrepContext(true);
+      for (const [prop, value] of filters) {
+        await provider.filter(ctxt, true, prop, '=', value);
+      }
+      const sets = await provider.executeFilters(ctxt);
+      expect(sets.length).toBe(1);
+      const expected = await bla11();
+      expect(expected.length).toBeGreaterThan(0);
+      const codes = await walk(sets[0]);
+      expect(codes.map(c => c.code)).toEqual(expected);
+      expect(await provider.filterSize(ctxt, sets[0])).toBe(expected.length);
+      // membership: the 11 digit form is in, the 10 digit form isn't
+      const pkg = codes[0];
+      expect(await provider.filterLocate(ctxt, sets[0], pkg.code)).toBeInstanceOf(NdcConcept);
+      const db = new SqliteDatabase(testDbPath, { readOnly: true });
+      let tenDigit;
+      try {
+        tenDigit = db.get('SELECT Code FROM NDCPackages WHERE Code11 = ?', [pkg.code]).Code;
+      } finally {
+        db.close();
+      }
+      expect(tenDigit).toContain('-');
+      expect(await provider.filterLocate(ctxt, sets[0], tenDigit)).toBeNull();
+    });
+
+    test('10-digit and 11-digit together: nothing', async () => {
+      const ctxt = await provider.getPrepContext(true);
+      await provider.filter(ctxt, true, 'code-type', '=', '10-digit');
+      await provider.filter(ctxt, true, 'code-type', '=', '11-digit');
+      const sets = await provider.executeFilters(ctxt);
+      expect(await provider.filterSize(ctxt, sets[0])).toBe(0);
+      expect(await walk(sets[0])).toEqual([]);
+    });
+  });
+
+  describe('Iterator (#485)', () => {
+    test('walks every product and package, as many as it counts', async () => {
+      const total = await provider.totalCount();
+      const iter = await provider.iterator(null);
+      expect(iter.total).toBe(total);
+      const codes = new Set();
+      let products = 0;
+      let c = await provider.nextContext(iter);
+      while (c) {
+        expect(c).toBeInstanceOf(NdcConcept);
+        if (!c.isPackage) {
+          products++;
+        }
+        codes.add(c.code);
+        c = await provider.nextContext(iter);
+      }
+      expect(codes.size).toBe(total);
+      expect(products).toBe(factory._productCount);
+      expect(await provider.countAllCodes(false)).toBe(total);
+    });
+
+    test('a concept has nothing under it', async () => {
+      const iter = await provider.iterator((await provider.locate('0002-0152')).context);
+      expect(iter.total).toBe(0);
+      expect(await provider.nextContext(iter)).toBeNull();
     });
   });
 

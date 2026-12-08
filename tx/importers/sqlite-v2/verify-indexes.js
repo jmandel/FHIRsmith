@@ -6,7 +6,7 @@
 //   node tx/importers/sqlite-v2/verify-indexes.js <copy.db>
 
 const crypto = require('crypto');
-const Database = require('better-sqlite3');
+const Database = require('../../../library/sql/better-sqlite3');
 const { buildIndexes, dropIndexes } = require('./indexes');
 
 function digests(db) {
@@ -31,6 +31,10 @@ function digests(db) {
 
 if (require.main === module) {
   const file = process.argv[2];
+  if (!file) {
+    console.error('usage: node verify-indexes.js <copy.db>');
+    process.exit(1);
+  }
   const db = new Database(file);
   db.pragma('journal_mode = OFF');
   db.pragma('synchronous = OFF');

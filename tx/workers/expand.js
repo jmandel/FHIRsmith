@@ -11,7 +11,7 @@
 const { supplementProperties } = require('../library/supplement-properties');
 const { TerminologyWorker } = require('./worker');
 const {TxParameters} = require("../params");
-const {Designations, SearchFilterText} = require("../library/designations");
+const {Designations, DesignationUse, SearchFilterText} = require("../library/designations");
 const { storedExpansionIssue } = require("../library/stored-expansion");
 const {Extensions} = require("../library/extensions");
 const {getValuePrimitive, getValueName, validateParameter} = require("../../library/utils/utilities");
@@ -238,6 +238,8 @@ class ValueSetExpander {
   worker;
   params;
   doingVersion = true;
+  /** the code system versions of the value set being imported (importValueSet) */
+  importVersions = null;
   excludedSystems = new Set();
   excludedProviders = []; // {system, cs} - see checkForExclusionVersionSpecialCase
   excluded = new Set();
@@ -298,15 +300,27 @@ class ValueSetExpander {
   }
 
   listDisplaysFromIncludeConcept(displays, concept, vs) {
+    const hasSame = (langCode, use, value) => displays.designations.some(d =>
+      (d.language ? d.language.code : '') === (langCode || '') &&
+      (d.use ? d.use.system : '') === (use ? use.system : '') &&
+      (d.use ? d.use.code : '') === (use ? use.code : '') &&
+      d.value === value
+    );
     if (concept.display) {
       if (!VersionUtilities.isR4Plus(this.worker.provider.getFhirVersion())) {
         displays.clear();
       }
       let lang = vs.language ? this.worker.languages.parse(vs.language) : null;
-      displays.addDesignation(true, "active", lang, null, concept.display);
+      const langCode = lang ? lang.code : '';
+      if (!hasSame(langCode, DesignationUse.DISPLAY, concept.display)) {
+        displays.addDesignation(true, "active", lang, null, concept.display);
       }
+    }
     for (const cd of concept.designation || []) {
-      displays.addDesignationFromConcept(cd);
+      const val = cd && cd.value ? cd.value.trim() : '';
+      if (!val || !hasSame(cd.language || '', cd.use || null, val)) {
+        displays.addDesignationFromConcept(cd);
+      }
     }
   }
   canonical(system, version) {
@@ -777,6 +791,46 @@ class ValueSetExpander {
    * reported once - an import used twice, or two imports with the same problem, or one this
    * expansion has found itself (e.g. a request supplement's), is not reported again
    */
+  /**
+   * valueset-unclosed (0..1) and its reason, once each on the expansion, whatever number of
+   * includes (fragments, grammars, imports, a stored expansion) marked it: the first unclosed,
+   * and one reason with the different reasons in it
+   * @param {Object} exp - the expansion
+   */
+  #singleUnclosed(exp) {
+    if (!Array.isArray(exp.extension)) {
+      return;
+    }
+    const UNCLOSED = 'http://hl7.org/fhir/StructureDefinition/valueset-unclosed';
+    const REASON = 'http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason';
+    const reasons = [];
+    let unclosed = null;
+    let reason = null;
+    const kept = [];
+    for (const ext of exp.extension) {
+      if (ext.url === UNCLOSED) {
+        if (!unclosed) {
+          unclosed = ext;
+          kept.push(ext);
+        }
+      } else if (ext.url === REASON) {
+        if (ext.valueString && !reasons.includes(ext.valueString)) {
+          reasons.push(ext.valueString);
+        }
+        if (!reason) {
+          reason = { ...ext };
+          kept.push(reason);
+        }
+      } else {
+        kept.push(ext);
+      }
+    }
+    if (reason && reasons.length > 0) {
+      reason.valueString = reasons.join('; ');
+    }
+    exp.extension = kept;
+  }
+
   #addImportedIssues(vs, exp) {
     if (!this.importedIssues) {
       return;
@@ -1020,9 +1074,24 @@ class ValueSetExpander {
     // the expansions whose property declarations the codes returned use: the import's, and, for
     // codes whose details were read only now (see #buildDeferred), the ones that added them
     const sources = new Set([vs.expansion]);
-    for (const c of vs.expansion.contains || []) {
-      await this.worker.checkAndYield('importValueSet');
-      count += await this.importValueSetItem(null, c, imports, offset, imported, sources);
+    // the versions of the code systems the import used: when this expansion has more than one
+    // version of a code system (doingVersion), its codes carry versions, the imported ones too
+    // (triage B15)
+    const prior = this.importVersions;
+    this.importVersions = new Map();
+    for (const p of vs.expansion.parameter || []) {
+      const v = p.name === 'used-codesystem' ? getValuePrimitive(p) : null;
+      if (v && v.includes('|')) {
+        this.importVersions.set(v.substring(0, v.indexOf('|')), v.substring(v.indexOf('|') + 1));
+      }
+    }
+    try {
+      for (const c of vs.expansion.contains || []) {
+        await this.worker.checkAndYield('importValueSet');
+        count += await this.importValueSetItem(null, c, imports, offset, imported, sources);
+      }
+    } finally {
+      this.importVersions = prior;
     }
     for (const source of sources) {
       this.importPropertyDefinitions(expansion, source.property, imported);
@@ -1033,6 +1102,12 @@ class ValueSetExpander {
   async importValueSetItem(p, c, imports, offset, imported, sources) {
     let count = 0;
     await this.worker.checkAndYield('importValueSetItem');
+    const orig = c;
+    if (this.doingVersion && !c.version && this.importVersions && this.importVersions.has(c.system)) {
+      // a copy: the import's expansion isn't changed (its own contains are walked below)
+      c = { ...c, version: this.importVersions.get(c.system) };
+      delete c.contains;
+    }
     const s = this.keyC(c);
     if (this.paging && (this.walked < this.offset || this.pageFilled()) && this.passesImports(imports, c.system, c.code, offset)
         && !(await this.isExcluded(c.system, c.version, c.code))) {
@@ -1059,7 +1134,7 @@ class ValueSetExpander {
       }
       this.map.set(s, c);
     }
-    for (const cc of c.contains || []) {
+    for (const cc of orig.contains || []) {
       await this.worker.checkAndYield('importValueSetItem');
       count += await this.importValueSetItem(c, cc, imports, offset, imported, sources);
     }
@@ -1128,9 +1203,9 @@ class ValueSetExpander {
             Extensions.addBoolean(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed", true);
             Extensions.addString(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason","This extension is based on a fragment of the code system " + cset.system);
           } else {
-            this.addParamUri(exp, cs.contentMode(), cs.system() + cs.system()+ (cs.version() ?  '|' + cs.version(): ""));
+            this.addParamUri(exp, 'used-codesystem', cs.system() + (cs.version() ? '|' + cs.version() : ''));
             Extensions.addBoolean(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed", true);
-            Extensions.addString(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason","This extension is based on a fragment of the code system " + cset.system);
+            Extensions.addString(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason", "This extension is based on a " + cs.contentMode() + " of the code system " + cset.system);
           }
         }
 
@@ -1252,7 +1327,14 @@ class ValueSetExpander {
     vsInfo.csDoOffset = true;
     this.paging = false;
     this.providerPaged = true;
-    this.canBeHierarchy = false;
+    // rows nest under their parent as on the usual path (includeCodes, excludeCodes): a code system
+    // with parents, each include and exclude with at most one filter (a whole-system include is
+    // walked there, not nested by parent: flat here)
+    const nests = cs.hasParents() && [...includes, ...excludes].every(cset => !cset.valueSet && (cset.filter || []).length === 1);
+    if (!nests) {
+      this.canBeHierarchy = false;
+    }
+    const parentOf = async (c) => (this.canBeHierarchy && !this.noDetails ? this.map.get(this.keyS(cs.system(), cs.version(), await cs.parent(c))) || null : null);
     const cds = new Designations(this.worker.i18n.languageDefinitions);
     for (const set of selection.sets || []) {
       while (await cs.filterMore(null, set)) {
@@ -1263,11 +1345,11 @@ class ValueSetExpander {
           await this.includeCode(cs, null, cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
             null, null, cds, null, null, expansion, null, null, null, null, null, excludeInactive, vsSrc.url);
         } else if (this.#defers(cs, await cs.code(c))) {
-          await this.includeCode(cs, null, cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
+          await this.includeCode(cs, await parentOf(c), cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
             null, null, cds, null, null, expansion, null, null, null, null, null, excludeInactive, vsSrc.url, () => this.#readDetails(cs, c));
         } else {
           await this.listDisplaysFromProvider(cds, cs, c);
-          await this.includeCode(cs, null, cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
+          await this.includeCode(cs, await parentOf(c), cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
             await cs.isDeprecated(c), await cs.getStatus(c), cds, await cs.definition(c), await cs.itemWeight(c),
             expansion, null, await cs.extensions(c), null, await this.#conceptProperties(cs, c), null, excludeInactive, vsSrc.url);
         }
@@ -1353,6 +1435,11 @@ class ValueSetExpander {
         this.checkProviderCanonicalStatus(expansion, cs, this.valueSet);
         const sv = this.canonical(await cs.system(), await cs.version());
         this.addParamUri(expansion, 'used-codesystem', sv);
+        if (!this.noDetails && typeof cs.listSupplements === 'function') {
+          for (const supp of cs.listSupplements(false)) {
+            this.reportedSupplements.add(supp);
+          }
+        }
 
         for (const u of cset.valueSet || []) {
           await this.worker.checkAndYield('processCodes#2');
@@ -1376,6 +1463,8 @@ class ValueSetExpander {
             Extensions.addBoolean(expansion, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed", true);
             Extensions.addString(expansion, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason", "The code System '" + cs.system() + "' has a grammar and so has infinite members. This extension is based on " + cs.specialEnumeration());
             await this.importValueSet(base, expansion, valueSets, 0);
+            // infinite members: there's no total, whatever the other includes add (#488)
+            this.noTotal();
             notClosed.value = true;
           } else if (!cs.canBeExpanded()) {
             throw new Issue("error", "not-supported", null, 'CODESYSTEM_NOT_ENUMERABLE', this.worker.i18n.translate('CODESYSTEM_NOT_ENUMERABLE', this.params.httpLanguages, [cs.system()]), null, 422).withDiagnostics(this.worker.opContext.diagnostics());
@@ -1412,10 +1501,11 @@ class ValueSetExpander {
               // expensive and pointless when no codes are being materialised. Only when it is
               // the value set's only include (another could include the same codes again), and
               // nothing but inactive codes is left out (activeOnly: the provider counts those) (A9)
-              // (null: the provider can't count without the inactive codes, so walk them)
+              // (null: the provider can't count without the inactive codes, so walk them; negative:
+              // it doesn't know how many codes it has (#487), so walk them too)
               counted = await cs.countAllCodes(excludeInactive || this.params.activeOnly);
             }
-            if (counted != null) {
+            if (counted != null && counted >= 0) {
               this.addToTotal(counted);
             } else {
               const iter = await cs.iterator(null);
@@ -1451,7 +1541,7 @@ class ValueSetExpander {
                 // cap limits which codes can be on a page, not how many the value set has, so the
                 // total is all of them, as for count=0 (and the walk stopped at the cap)
                 const all = await cs.countAllCodes(excludeInactive);
-                this.addToTotal(all != null ? all : tcount);
+                this.addToTotal(all != null && all >= 0 ? all : tcount);
               } else {
                 this.addToTotal(tcount);
               }
@@ -1852,6 +1942,11 @@ class ValueSetExpander {
         this.checkResourceCanonicalStatus(expansion, cs, this.valueSet);
         const sv = this.canonical(await cs.system(), await cs.version());
         this.addParamUri(expansion, 'used-codesystem', sv);
+        if (!this.noDetails && typeof cs.listSupplements === 'function') {
+          for (const supp of cs.listSupplements(false)) {
+            this.reportedSupplements.add(supp);
+          }
+        }
 
         for (const u of cset.valueSet || []) {
           await this.worker.checkAndYield('processCodes#3');
@@ -2058,6 +2153,10 @@ class ValueSetExpander {
     const iter = await cs.iterator(context);
     if (iter) {
       let c = await cs.nextContext(iter);
+      if (c && !cs.hasParents()) {
+        // a code system without parents for an expansion (as the filter path above): the rows are flat
+        this.canBeHierarchy = false;
+      }
       while (c) {
         await this.worker.checkAndYield('processCodeAndDescendants#3');
         result += await this.includeCodeAndDescendants(cs, c, expansion, imports, n, excludeInactive, srcUrl, visited);
@@ -2550,6 +2649,7 @@ class ValueSetExpander {
 
     this.worker.opContext.log('finish up');
 
+    this.#singleUnclosed(exp);
     let list;
     if (notClosed.value) {
       if (!Extensions.has(exp, 'http://hl7.org/fhir/StructureDefinition/valueset-unclosed')) {

@@ -19,6 +19,7 @@ This server provides a set of server-side services that are useful for the FHIR 
 * VCL (`vcl`) - **Parse VCL expressions** into FHIR ValueSet resources (as running at http://fhir.org/vcl)
 * Publisher (`publisher`) - FHIR publishing services (as running at [healthintersections.com.au](http://www.healthintersections.com.au/publisher))
 * [Extension tracker](extension-tracker/readme.md) (`ext-tracker`) - tracks extensions, profiles and extension usage across FHIR Implementation Guides, from data the IG Publisher submits
+* [Server tracker](tracker/readme.md) (`tracker`) - lists the FHIRsmith servers that are running, from what they post (as running at https://www.healthintersections.com.au/tracker)
 * [Folder](folder/readme.md) (`folder`) - serves static files from one or more directories, with optional authenticated upload
 
 ## Planned
@@ -37,6 +38,7 @@ This server provides a set of server-side services that are useful for the FHIR 
 * License: BSD-3-Clause (see [LICENSE](LICENSE))
 * Contribution Policy: Make PRs. PRs have to pass all the tests
 * Security Information: See [security.md](security.md)
+* Every FHIRsmith server posts its version, host name, modules, request rate and administrator's email address (solely so we can contact you about operational or security problems) to the [server tracker](tracker/readme.md) once a day, unless its configuration says not to: see [Server tracker](CONFIGURATION.md#server-tracker)
 
 ## Build Status
 ![CI Build](https://github.com/HealthIntersections/fhirsmith/actions/workflows/ci.yml/badge.svg)
@@ -94,7 +96,7 @@ During development with a cloned repository, the data directory defaults to `[ro
 is provided by the host — see Deployment below.
 
 ### Prerequisites
-- Node.js 24+
+- Node.js 24 or later
 - NPM or Yarn
 - Java 17+ (for FHIR validator, also for the test cases)
 
@@ -174,7 +176,7 @@ use the `FHIRSMITH_DATA_DIR` environment variable to locate the data directory.
 ### npm Global Install
 
 ```bash
-# Install globally
+# Install globally (no install scripts or native build tools required)
 npm install -g fhirsmith
 
 # Create a data directory
@@ -196,15 +198,6 @@ FHIRSMITH_DATA_DIR=/var/lib/fhirsmith fhirsmith
 
 For cluster mode (a master and tx-workers - see [cluster.md](cluster.md)), run `fhirsmith-cluster`
 instead of `fhirsmith`.
-
-### Changing the Node.js version
-
-Some of FHIRsmith's dependencies (the SQLite drivers) are native modules, built for the
-version of Node.js that installed them. After upgrading Node.js, rebuild them - `npm rebuild`
-in the FHIRsmith folder, or `npm rebuild -g fhirsmith` for a global install - or reinstall
-FHIRsmith. Otherwise the server stops at startup with "compiled against a different Node.js
-version". (With nvm, each Node.js version has its own global packages, so install FHIRsmith
-again under the new version.) Docker images aren't affected.
 
 ### Docker Installation
 
@@ -235,6 +228,33 @@ Available tags:
 - `latest`: Latest stable release
 - `vX.Y.Z`: Specific version (e.g., `v1.0.0`)
 - `cibuild`: Latest build from the main branch
+
+### Clone-and-Run
+
+```bash
+git clone https://github.com/HealthIntersections/FHIRsmith
+cd FHIRsmith
+
+# Install the dependencies a server needs
+npm ci --omit=dev
+
+# Create a data directory
+mkdir -p /var/lib/fhirsmith
+cp config-template.json /var/lib/fhirsmith/config.json
+# Edit config.json as needed
+
+export FHIRSMITH_DATA_DIR=/var/lib/fhirsmith
+npm run check   # check the configuration
+npm start
+```
+
+To update: `git pull`, then `npm ci --omit=dev` again.
+
+`npm ci` installs exactly what `package-lock.json` lists. `--omit=dev` leaves out the
+devDependencies (jest, ESLint and what they bring in), which only the tests and the linter use.
+A plain `npm install` works too, but installs all of those as well, and npm then warns about
+install scripts in some of them (`allowScripts` in package.json says none of them need to run).
+The npm global install and the Docker image never include the devDependencies.
 
 ### Windows Installation
 

@@ -7,7 +7,7 @@ const {
 } = require('../sct/structures');
 const {
   SnomedExpressionServices, SnomedExpression, SnomedConcept,
-  SnomedExpressionParser, NO_REFERENCE, SnomedServicesRenderOption
+  SnomedExpressionParser, NO_REFERENCE, SnomedServicesRenderOption, SnomedExpressionStatus
 } = require('../sct/expressions');
 const {DesignationUse} = require("../library/designations");
 const {BaseCSServices} = require("./cs-base");
@@ -22,7 +22,7 @@ const {Issue} = require("../library/operation-outcome");
 const ECL_YIELD_EVERY = 256;
 let eclTicks = 0;
 const {debugLog} = require("../operation-context");
-const {editionName, editionCode, SNOMED_LINKABLE_EDITIONS} = require("../sct/editions");
+const {editionName, editionCode, snomedCodeLink, noteLoadedRelease, heldReleaseVersion} = require("../sct/editions");
 const {SnomedTextIndex, SnomedTextIndexes, rankMatches} = require("../sct/text-index");
 const { TextQuery } = require("../library/text-match");
 const {Language} = require("../../library/i18n/languages");
@@ -434,7 +434,7 @@ class SnomedServices {
    * @returns {Promise<Uint32Array>}
    */
   wholeWalkOrder(pause = () => new Promise(resolve => setImmediate(resolve))) {
-    if (!this._wholeWalkOrder) {
+    if (this._wholeWalkOrder == null) {
       this._wholeWalkOrder = this.#makeWholeWalkOrder(pause);
       // a failure isn't kept: the next one tries again
       this._wholeWalkOrder.catch(() => {
@@ -896,7 +896,8 @@ class SnomedServices {
     if (!mine || !target.found) return null;
     for (const d of this.moduleDependencies(mine)) {
       if (d.module === target.index && (!m[2] || m[2] === d.targetEffectiveTime)) {
-        const version = d.targetEffectiveTime ? `http://snomed.info/sct/${m[1]}/version/${d.targetEffectiveTime}` : `http://snomed.info/sct/${m[1]}`;
+        // the release depended on, if this server holds it; else just the edition
+        const version = heldReleaseVersion(m[1], d.targetEffectiveTime);
         return { moduleId: m[1], moduleIndex: target.index, version, modules: this.editionModules(target.index) };
       }
     }
@@ -1260,11 +1261,16 @@ class SnomedServices {
    * @returns {number[]}
    */
   _eclEnumerateAllConcepts = function (opContext) {
-    const all = [];
+    // a concept's index is its place in the list times the record size: no need to read
+    // each record (tx.fhir.org, 2026-12: reading them all held the server for seconds)
+    // (sqlite-v2's views of the structures (sqlite-v2/sct-main-ecl.js) are not a
+    // SnomedConceptList: those are read one by one)
+    const size = this.concepts.constructor.CONCEPT_SIZE;
     const n = this.concepts.count();
+    const all = new Array(n);
     for (let i = 0; i < n; i++) {
-      if (opContext) opContext.deadCheck('ecl:enumerateAllConcepts');
-      all.push(this.concepts.getConceptByCount(i).index);
+      if (opContext && (i & 4095) === 0) opContext.deadCheck('ecl:enumerateAllConcepts');
+      all[i] = Number.isInteger(size) ? i * size : this.concepts.getConceptByCount(i).index;
     }
     return all;
   };
@@ -2392,8 +2398,8 @@ class SnomedServices {
     const baseSet = this._eclResolveSet(await this._evalECLNode(node.base, opContext), opContext);
     // Only gather what this refinement can look at: the inbound relationships (for R
     // attributes) and the concrete values are costly to collect for every concept
-    const needs = this._refinementNeeds(node.refinement);
     await this._eclPrepareRefinement(node.refinement, opContext);
+    const needs = this._refinementNeeds(node.refinement);
     // The concepts that can possibly match, found from the attribute values' inbound
     // relationships - when that is a smaller job than testing every concept in the base
     const candidates = await this._refinementCandidates(node.refinement, baseSet.length, opContext);
@@ -2412,23 +2418,31 @@ class SnomedServices {
 
   /**
    * What the relationship records for a refinement must include: inbound relationships
-   * when some attribute is reversed (R), concrete values when some comparison is concrete
-   * (numeric / string / boolean).
+   * when some attribute is reversed (R) - the inbound is-a relationships (a concept's children)
+   * only when the reversed attribute can be is-a, as there are many of them - and concrete values
+   * when some comparison is concrete (numeric / string / boolean). After _eclPrepareRefinement,
+   * which works out the attribute types
    * @param {object} refinement
-   * @returns {{inbound: boolean, concrete: boolean}}
+   * @returns {{inbound: boolean, inboundIsA: boolean, concrete: boolean}}
    */
   _refinementNeeds = function (refinement) {
-    const needs = { inbound: false, concrete: false, lean: true };
+    const needs = { inbound: false, inboundIsA: false, concrete: false, lean: true };
     const walk = (n) => {
       if (!n) return;
       if (n.type === ECLNodeType.ATTRIBUTE) {
-        if (n.reverse) needs.inbound = true;
+        if (n.reverse) {
+          needs.inbound = true;
+          // R 116680003 |Is a| = X: is-a is an attribute (a 246061005 |Attribute|), in either direction
+          const t = n._eclResolved && n._eclResolved.types;
+          if (!t || t.any || t.types.has(this.isAIndex)) needs.inboundIsA = true;
+        }
         if (n.comparison && n.comparison.type !== ECLNodeType.EXPRESSION_COMPARISON) needs.concrete = true;
       } else if (Array.isArray(n.attributes)) {
         n.attributes.forEach(walk);
       } else {
         // a refinement shape this doesn't know: collect everything
         needs.inbound = true;
+        needs.inboundIsA = true;
         needs.concrete = true;
       }
     };
@@ -2448,7 +2462,15 @@ class SnomedServices {
     if (!resolved) {
       resolved = { types: await this._eclAttributeTypes(attr.name, opContext) };
       if (attr.comparison.type === ECLNodeType.EXPRESSION_COMPARISON) {
-        resolved.valueSet = new Set(this._eclResolveSet(await this._evalECLNode(attr.comparison.value, opContext), opContext));
+        const value = await this._evalECLNode(attr.comparison.value, opContext);
+        if (value.eclWildcard && (!value.descendants || value.descendants.length === 0)) {
+          // `= *`: any value. No set of every concept to build (and look up in): valueSet is
+          // null. tx.fhir.org, 2026-12: building it held the server for up to 12s
+          resolved.anyValue = true;
+          resolved.valueSet = null;
+        } else {
+          resolved.valueSet = new Set(this._eclResolveSet(value, opContext));
+        }
       } else {
         resolved.concrete = this._eclConcreteMatcher(attr.comparison);
       }
@@ -2553,7 +2575,8 @@ class SnomedServices {
     if (attr.reverse) return null;
     if (attr.cardinality && !(attr.cardinality.min >= 1)) return null;
     const { types, valueSet } = await this._eclResolveAttribute(attr, opContext);
-    if (valueSet.size >= baseSize) return null;
+    // any value (`= *`): every concept with the attribute; no cheaper than testing the base set
+    if (!valueSet || valueSet.size >= baseSize) return null;
     const candidates = new Set();
     for (const valueIdx of valueSet) {
       if (this._eclTick(opContext, 'ecl:refinementCandidates')) await opContext.checkAndYield('ecl:refinementCandidates');
@@ -2697,7 +2720,8 @@ class SnomedServices {
       if (!types.any && !types.types.has(rel.relType)) continue;
       if (groupFilter !== null && rel.group !== groupFilter) continue;
       const value = reverse ? rel.source : rel.target;
-      if (valueSet.has(value) !== notEquals) matched.add(rel.group + ':' + value);
+      // no valueSet: any value (`= *`)
+      if ((valueSet ? valueSet.has(value) : true) !== notEquals) matched.add(rel.group + ':' + value);
     }
     return matched.size;
   };
@@ -2821,7 +2845,8 @@ class SnomedServices {
     if (inbounds) {
       for (const relIdx of this.refs.getReferences(inbounds) || []) {
         const rel = lean ? this.relationships.getRelationshipCore(relIdx) : this.relationships.getRelationship(relIdx);
-        if (rel.active && rel.relType !== this.isAIndex) {
+        // the inbound is-a relationships only when asked for (_refinementNeeds)
+        if (rel.active && (rel.relType !== this.isAIndex || (needs && needs.inboundIsA))) {
           out.push({ ...rel, inbound: true });
         }
       }
@@ -3324,6 +3349,11 @@ class SnomedProvider extends BaseCSServices {
 
     if (ctxt.isComplex()) {
       return this.sct.expressionServices.renderExpression(ctxt.expression, SnomedServicesRenderOption.Minimal);
+    } else if (ctxt.source && ctxt.expression && ctxt.getReference() !== NO_REFERENCE) {
+      // a single concept written as an expression (with its term, or a definition status): the
+      // normal form is the concept id, and <<< if it was given (triage B8)
+      const id = this.sct.getConceptId(ctxt.getReference());
+      return (ctxt.expression.status === SnomedExpressionStatus.SubsumedBy ? '<<<' : '') + id;
     } else {
       return ctxt.getCode() || this.sct.getConceptId(ctxt.getReference());
     }
@@ -3843,13 +3873,18 @@ class SnomedProvider extends BaseCSServices {
       // the normal forms: only when asked for by name (not by default, not by property=*)
       this.#addNormalFormProperties(ctxt, props, params);
       if (ctxt instanceof SnomedExpressionContext) {
-        // ignore concepts for now, but list refinements and refinement groups
+        // ignore concepts for now, but list refinements and refinement groups: the attributes
+        // asked for, as for a concept's (all of them when no property is asked for; triage B9)
         for (const refinement of ctxt.expression.refinements) {
-          await this._addRefinementProperty(params, refinement);
+          if (this._hasProp(props, refinement.name.code, true)) {
+            await this._addRefinementProperty(params, refinement);
+          }
         }
         for (const refinementGroup of ctxt.expression.refinementGroups) {
           for (const refinement of refinementGroup.refinements) {
-            await this._addRefinementProperty(params, refinement);
+            if (this._hasProp(props, refinement.name.code, true)) {
+              await this._addRefinementProperty(params, refinement);
+            }
           }
         }
       }
@@ -4701,7 +4736,9 @@ class SnomedProvider extends BaseCSServices {
       return null;
     }
     const id = this.sct.getConceptId(ref);
-    if ((await this.code(ctxt)) !== id) {
+    // only the concept id as it is: not another spelling of it (a term, ===), which code() now
+    // normalises to the id (triage B8)
+    if ((ctxt.source || id) !== id) {
       return null;
     }
     const seen = new Set();
@@ -5029,21 +5066,14 @@ class SnomedServicesFactory extends CodeSystemFactoryProvider {
   /**
    * A concept links to snomed.info, which redirects to a browser: in its edition when that is
    * one snomed.info knows, otherwise without an edition. An expression links to the browser's
-   * home page. The same links as SnomedUtilities.getSctLink in org.hl7.fhir.core.
+   * home page. The same links as SnomedUtilities.getSctLink in org.hl7.fhir.core (editions.js
+   * snomedCodeLink, which the sqlite-v2 provider uses too).
    */
   codeLink(context) {
     if (!context || !context.expression) {
       return undefined;
     }
-    const code = context.isSimple() ? (context.source || context.expression.concepts[0].code) : null;
-    if (!code || !/^\d+$/.test(code)) {
-      return 'https://browser.ihtsdotools.org/';
-    }
-    const m = /^http:\/\/snomed\.info\/sct\/(\d+)/.exec(this.version() || '');
-    if (m && SNOMED_LINKABLE_EDITIONS.has(m[1])) {
-      return `http://snomed.info/sct/${m[1]}/id/${code}`;
-    }
-    return `http://snomed.info/id/${code}`;
+    return snomedCodeLink(context.isSimple() ? (context.source || context.expression.concepts[0].code) : null, this.version());
   }
 
   getPartialVersion() {
@@ -5293,6 +5323,7 @@ class SnomedServicesFactory extends CodeSystemFactoryProvider {
     this.mapped = reader.mapped;
     this.snomedServices = new SnomedServices(this._sharedData);
     this._loaded = true;
+    noteLoadedRelease(this.version());
   }
 
   defaultVersion() {
