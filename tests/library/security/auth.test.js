@@ -191,6 +191,32 @@ describe('logging in with a password', () => {
     expect((await agent.get('/module/page')).text).toBe('hello person');
   });
 
+  test('showing the login and forgotten password forms saves no session (crawlers fetch them)', async () => {
+    const sessions = () => auth.store.db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n;
+    const before = sessions();
+    for (const url of ['/auth/login?return=%2Fmodule%2Fpage', '/auth/forgot', '/auth/login']) {
+      const page = await request(app).get(url);
+      expect(page.status).toBe(200);
+      const cookies = (page.headers['set-cookie'] || []).map(c => c.split('=')[0]);
+      expect(cookies).not.toContain('fhirsmith.sid');
+      expect(cookies).toContain('fhirsmith.pre');
+    }
+    expect(sessions()).toBe(before);
+  });
+
+  test('the login form\'s token must go with its cookie', async () => {
+    const agent = request.agent(app);
+    const _csrf = (await agent.get('/auth/login')).text.match(/name="_csrf" value="([^"]+)"/)[1];
+    // no cookie: refused
+    expect((await request(app).post('/auth/login').type('form').send({ login: 'person', password: GOOD, _csrf })).status).toBe(403);
+    // another browser's cookie: refused
+    const other = request.agent(app);
+    await other.get('/auth/login');
+    expect((await other.post('/auth/login').type('form').send({ login: 'person', password: GOOD, _csrf })).status).toBe(403);
+    expect((await agent.post('/auth/login').type('form').send({ login: 'person', password: GOOD, _csrf: 'x' + _csrf.substring(1) })).status).toBe(403);
+    expect((await agent.post('/auth/login').type('form').send({ login: 'person', password: GOOD, _csrf })).status).toBe(302);
+  });
+
   test('a wrong password, an unknown user, a disabled user: the same answer', async () => {
     expect((await login(app, 'person', 'wrong-password-here')).res.status).toBe(401);
     expect((await login(app, 'nobody', GOOD)).res.status).toBe(401);
@@ -390,10 +416,10 @@ describe('a user\'s account', () => {
     // a module's page, made with a template, knowing nothing about logins
     app.get('/module/html', (req, res) => res.send(htmlServer.renderPage('root', 'A page', '<p>content</p>')));
     let page = (await request(app).get('/module/html')).text;
-    expect(page).toContain('<span style="float: right"><a href="/auth/login?return=%2Fmodule%2Fhtml" style="color: gold">Login</a></span>');
+    expect(page).toContain('<span style="float: right"><a href="/auth/login?return=%2Fmodule%2Fhtml" rel="nofollow" style="color: gold">Login</a></span>');
     // the login page's Login doesn't come back to itself
     page = (await request(app).get('/auth/login?return=%2Fmodule%2Fhtml')).text;
-    expect(page).toContain('<span style="float: right"><a href="/auth/login" style="color: gold">Login</a></span>');
+    expect(page).toContain('<span style="float: right"><a href="/auth/login" rel="nofollow" style="color: gold">Login</a></span>');
     const { agent } = await login(app, 'person', GOOD);
     page = (await agent.get('/module/html')).text;
     expect(page).toContain('<span style="float: right"><a href="/auth/account" style="color: gold" title="Your account">person</a></span>');
@@ -467,6 +493,25 @@ describe('logging in with GitHub', () => {
     await viaGithub(request.agent(app));
     expect(auth.store.users()).toHaveLength(1);
     expect(auth.store.userByGithub(42).github_login).toBe('octocat-renamed');
+  });
+
+  test('starting a login saves no session; the state is in a signed cookie', async () => {
+    const sessions = () => auth.store.db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n;
+    const before = sessions();
+    const start = await request(app).get('/auth/github?return=%2Fmodule%2Fpage');
+    expect(start.status).toBe(302);
+    const cookies = (start.headers['set-cookie'] || []).map(c => c.split(';')[0]);
+    expect(cookies.map(c => c.split('=')[0])).toEqual(['fhirsmith.oauth']);
+    expect(sessions()).toBe(before);
+    // a changed cookie is refused, even with the right state
+    const state = new URL(start.headers.location).searchParams.get('state');
+    const [value, sig] = cookies[0].substring('fhirsmith.oauth='.length).split('.');
+    const kept = JSON.parse(Buffer.from(value, 'base64url').toString());
+    const forged = Buffer.from(JSON.stringify({ ...kept, returnTo: '/elsewhere' })).toString('base64url') + '.' + sig;
+    expect((await request(app).get(`/auth/github/callback?code=good&state=${encodeURIComponent(state)}`)
+      .set('Cookie', `fhirsmith.oauth=${forged}`)).status).toBe(400);
+    expect((await request(app).get(`/auth/github/callback?code=good&state=${encodeURIComponent(state)}`)
+      .set('Cookie', cookies[0])).status).toBe(302);
   });
 
   test('a state that isn\'t this session\'s, or a bad code, is refused', async () => {
@@ -623,7 +668,7 @@ describe('logging in with Google', () => {
     const os = require('os');
     const fs = require('fs');
     const path = require('path');
-    const Database = require('better-sqlite3');
+    const Database = require('../../../library/sql/better-sqlite3');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-old-'));
     const file = path.join(tmp, 'auth.db');
     const old = new Database(file);
@@ -640,6 +685,158 @@ describe('logging in with Google', () => {
       expect(store.userByGoogle('55').login).toBe('before');
       const other = store.createUser({ login: 'other' });
       expect(() => store.setIdentity('google', other, '55', 'x@example.org')).toThrow();
+    } finally {
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('logging in with HL7', () => {
+  let app;
+  const realFetch = global.fetch;
+  const ISSUER = 'https://hl7.my.site.com/LightningMemberPortal';
+  let info;
+  let tokenCalls;
+  beforeEach(async () => {
+    app = makeApp({ hl7: { clientId: 'hid', clientSecret: 'hsecret' }, administrators: ['hl7:boss@example.org', 'hl7:#005BYID'] });
+    info = { user_id: '005AAA', sub: `${ISSUER}/id/00DXX/005AAA`, email: 'Jane.Doe@example.org', email_verified: true, name: 'Jane Doe', preferred_username: 'jane.doe@example.org.hl7' };
+    tokenCalls = [];
+    global.fetch = async (url, init) => {
+      const u = String(url);
+      const ok = (body) => ({ ok: true, status: 200, json: async () => body });
+      if (u === `${ISSUER}/services/oauth2/token`) {
+        const body = new URLSearchParams(init.body);
+        tokenCalls.push(body);
+        if (body.get('grant_type') !== 'authorization_code' || body.get('redirect_uri') !== 'https://fhir.example.org/auth/hl7/callback' ||
+          body.get('code') !== 'good' || body.get('client_secret') !== 'hsecret') {
+          return { ok: false, status: 400, json: async () => ({ error: 'invalid_grant', error_description: 'authentication failure' }) };
+        }
+        return ok({ access_token: '00D!x', id_token: 'x.y.z' });
+      }
+      if (u === `${ISSUER}/services/oauth2/userinfo`) {
+        expect(init.headers.Authorization).toBe('Bearer 00D!x');
+        return ok(info);
+      }
+      throw new Error('unexpected fetch ' + u);
+    };
+  });
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  async function viaHl7(agent, { code = 'good', link = false } = {}) {
+    const start = link ? await form(agent, '/auth/account/hl7/link', {}, '/auth/account') : await agent.get('/auth/hl7?return=%2Fmodule%2Fpage');
+    expect(start.status).toBe(302);
+    const to = new URL(start.headers.location);
+    expect(to.origin + to.pathname).toBe(`${ISSUER}/services/oauth2/authorize`);
+    expect(to.searchParams.get('client_id')).toBe('hid');
+    expect(to.searchParams.get('scope')).toBe('openid email profile');
+    expect(to.searchParams.get('response_type')).toBe('code');
+    expect(to.searchParams.get('redirect_uri')).toBe('https://fhir.example.org/auth/hl7/callback');
+    expect(to.searchParams.get('code_challenge_method')).toBe('S256');
+    const challenge = to.searchParams.get('code_challenge');
+    const res = await agent.get(`/auth/hl7/callback?code=${code}&state=${encodeURIComponent(to.searchParams.get('state'))}`);
+    // PKCE: the verifier sent with the code is the one the challenge was made from
+    const verifier = tokenCalls.length ? tokenCalls[tokenCalls.length - 1].get('code_verifier') : null;
+    if (verifier) {
+      expect(verifier).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(require('crypto').createHash('sha256').update(verifier).digest('base64url')).toBe(challenge);
+      expect(start.headers.location).not.toContain(verifier);
+    }
+    return res;
+  }
+
+  test('the login page offers HL7', async () => {
+    const page = (await request(app).get('/auth/login?return=%2Fips')).text;
+    expect(page).toContain('href="/auth/hl7?return=%2Fips">Log in with HL7');
+  });
+
+  test('the first login makes an account with no roles, tied to the Salesforce user id; the next finds it', async () => {
+    const agent = request.agent(app);
+    const res = await viaHl7(agent);
+    expect(res.headers.location).toBe('/module/page');
+    expect((await agent.get('/module/page')).text).toBe('hello Jane.Doe');
+    expect(tokenCalls).toHaveLength(1);
+    const u = auth.store.userByHl7('005AAA');
+    expect(u.hl7_handle).toBe('jane.doe@example.org');
+    expect(u.email).toBe('Jane.Doe@example.org');
+    expect(auth.store.rolesOf(u.id)).toEqual([]);
+    info.email = 'jane@example.org';
+    await viaHl7(request.agent(app));
+    expect(auth.store.users()).toHaveLength(1);
+    expect(auth.store.userByHl7('005AAA').hl7_handle).toBe('jane@example.org');
+    expect(auth.dailyReport({ since: Date.now() - 60000, now: Date.now() + 1000 })).toMatch(/^2 logins\. /);
+  });
+
+  test('an unverified address is not used: the username is the handle, and the account has no email', async () => {
+    info.email_verified = false;
+    await viaHl7(request.agent(app));
+    const u = auth.store.userByHl7('005AAA');
+    expect(u.hl7_handle).toBe('username:jane.doe@example.org.hl7');
+    expect(u.email).toBeNull();
+  });
+
+  test('a username that looks like an administrator\'s address does not make an administrator', async () => {
+    info = { user_id: '005FAKE', email: 'boss@example.org', email_verified: false, preferred_username: 'Boss@example.org', name: 'Not the boss' };
+    await viaHl7(request.agent(app));
+    expect(auth.principalById(auth.store.userByHl7('005FAKE').id).isAdmin).toBe(false);
+    expect(auth.store.adminPin('hl7:boss@example.org')).toBeNull();
+  });
+
+  test('a bad code, no user id, or a made-up state is refused', async () => {
+    const bad = await viaHl7(request.agent(app), { code: 'bad' });
+    expect(bad.status).toBe(400);
+    expect(bad.text).toContain('invalid_grant');
+    delete info.user_id;
+    expect((await viaHl7(request.agent(app))).status).toBe(400);
+    expect((await request.agent(app).get('/auth/hl7/callback?code=good&state=x')).status).toBe(400);
+    expect(auth.store.users()).toHaveLength(0);
+  });
+
+  test('a password account links HL7 and logs in with it', async () => {
+    const id = await makeUser('jane', GOOD);
+    const { agent } = await login(app, 'jane', GOOD);
+    expect((await agent.get('/auth/account')).text).toContain('Link HL7 account');
+    expect((await viaHl7(agent, { link: true })).headers.location).toBe('/auth/account');
+    const fresh = request.agent(app);
+    await viaHl7(fresh);
+    expect((await fresh.get('/module/page')).text).toBe('hello jane');
+    expect(auth.store.userByHl7('005AAA').id).toBe(id);
+  });
+
+  test('configured hl7: administrators, by address and by id', async () => {
+    info = { user_id: '005BOSS', email: 'Boss@example.org', email_verified: true, name: 'Boss' };
+    await viaHl7(request.agent(app));
+    expect(auth.principalById(auth.store.userByHl7('005BOSS').id).isAdmin).toBe(true);
+    info = { user_id: '005BYID', email: 'other@example.org', email_verified: true, name: 'Other' };
+    await viaHl7(request.agent(app));
+    expect(auth.principalById(auth.store.userByHl7('005BYID').id).isAdmin).toBe(true);
+    // the same address as a plain email entry is a different thing
+    expect(auth.isConfiguredAdministrator({ email: 'boss@example.org' }, auth.configuredAdministrators())).toBeFalsy();
+  });
+
+  test('a database from before HL7 gets the columns', () => {
+    const os = require('os');
+    const fs = require('fs');
+    const path = require('path');
+    const Database = require('../../../library/sql/better-sqlite3');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-old-'));
+    const file = path.join(tmp, 'auth.db');
+    const old = new Database(file);
+    old.exec(`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, login TEXT UNIQUE NOT NULL COLLATE NOCASE, name TEXT NOT NULL DEFAULT '',
+      email TEXT UNIQUE COLLATE NOCASE, password_hash TEXT, github_id TEXT UNIQUE, github_login TEXT, google_id TEXT, google_email TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1, epoch INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, last_login_at TEXT)`);
+    old.prepare("INSERT INTO users (login, created_at) VALUES ('before', '2026-01-01T00:00:00Z')").run();
+    old.close();
+    const { AuthStore } = require('../../../library/security/auth/store');
+    const store = new AuthStore(file, { bcryptCost: 4 });
+    try {
+      const u = store.userByLogin('before');
+      store.setIdentity('hl7', u.id, '005X', 'before@example.org');
+      expect(store.userByHl7('005X').login).toBe('before');
+      const other = store.createUser({ login: 'other' });
+      expect(() => store.setIdentity('hl7', other, '005X', 'x@example.org')).toThrow();
     } finally {
       store.close();
       fs.rmSync(tmp, { recursive: true, force: true });

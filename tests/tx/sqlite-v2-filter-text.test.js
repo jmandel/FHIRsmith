@@ -5,15 +5,15 @@
 //              concept's descriptions, the filter split as the terms are, short words, ranking,
 //              the request's language), on the test edition cache and its reverse-loaded file,
 //              with the stored word index and without it (built in memory, as main does)
-//   RxNorm     cs-rxnorm.js's stem search, on an RRF fixture through both importers
+//   RxNorm     cs-rxnorm.js's stem search, on an RRF fixture (its answers recorded before it was
+//              removed: tests/data/rxnorm-v1-answers.json)
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const Database = require('better-sqlite3');
+const Database = require('../../library/sql/better-sqlite3');
 const { SnomedServicesFactory } = require('../../tx/cs/cs-snomed');
-const { RxNormServicesFactory } = require('../../tx/cs/cs-rxnorm');
-const { RxNormImporter } = require('../../tx/importers/import-rxnorm.module');
+const { rxnormV1 } = require('../helpers/rxnorm-v1-answers');
 const { importSnomedV2FromCache } = require('../../tx/importers/import-sct-v2-cache.module');
 const { importRxNormV2 } = require('../../tx/importers/import-rxnorm-v2.module');
 const { loadSqliteV2Factory } = require('../../tx/sqlite-v2');
@@ -21,31 +21,14 @@ const { OperationContext } = require('../../tx/operation-context');
 const { SearchFilterText } = require('../../tx/library/designations');
 const { Languages } = require('../../library/i18n/languages');
 const { TestUtilities } = require('../test-utilities');
+const { mergeSnapshot } = require('../helpers/sqlite-v2-test-helpers');
 
 const { SnomedImporter } = require('../../tx/importers/import-sct.module');
 // main's importer requires the license the edition is distributed under (cache format 21)
 const SCT_LICENSE = path.join(__dirname, '../../tx/data/snomed/license.txt');
 
 const SRC = path.resolve(__dirname, '../../tx/data/snomed');
-let dir, op, langDefs, main, stored, memory, rxMain, rxV2;
-
-const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
-// the test edition is split by module; main's cache importer reads one file of each kind
-function mergeSnapshot(src, dst) {
-  const groups = new Map();
-  for (const f of walk(src)) {
-    if (!f.endsWith('.txt') || /Readme/i.test(f)) continue;
-    const rel = path.relative(src, f);
-    const key = path.join(path.dirname(rel), path.basename(rel).replace(/_(INT|TEST1000003|LO1010000)_/, '_MERGED_'));
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(f);
-  }
-  for (const [k, files] of groups) {
-    const out = path.join(dst, k);
-    fs.mkdirSync(path.dirname(out), { recursive: true });
-    fs.writeFileSync(out, files.flatMap((f, i) => fs.readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean).slice(i ? 1 : 0)).join('\n') + '\n');
-  }
-}
+let dir, op, langDefs, main, stored, memory, rxV2;
 
 // RXNCONSO: RXCUI|LAT|TS|LUI|STT|SUI|ISPREF|RXAUI|SAUI|SCUI|SDUI|SAB|TTY|CODE|STR|SRL|SUPPRESS|CVF
 const conso = (cui, aui, tty, str, sup = 'N', sab = 'RXNORM') => [cui, 'ENG', '', '', '', '', '', aui, '', '', '', sab, tty, cui, str, '', sup, ''].join('|');
@@ -75,10 +58,6 @@ async function buildRxNorm() {
   fs.writeFileSync(path.join(rrf, 'RXNREL.RRF'), '');
   fs.writeFileSync(path.join(rrf, 'RXNSTY.RRF'), ['6809', '861007'].map((c) => `${c}|T121|||A|`).join('\n') + '\n');
   fs.writeFileSync(path.join(rrf, 'RXNSAB.RRF'), '');
-  const quiet = jest.spyOn(console, 'log').mockImplementation(() => {});
-  try {
-    await new RxNormImporter(rrf, path.join(dir, 'rx-classic.db'), '01012026', { verbose: false }).import();
-  } finally { quiet.mockRestore(); }
   await importRxNormV2({ source: rrf, dest: path.join(dir, 'rx-v2.db'), version: '01012026', overwrite: true, log: () => {} });
 }
 
@@ -106,14 +85,11 @@ beforeAll(async () => {
   stored = await loadSqliteV2Factory(op.i18n, path.join(dir, 'sct.db'));
   memory = await loadSqliteV2Factory(op.i18n, path.join(dir, 'sct-bare.db'));
   await buildRxNorm();
-  rxMain = new RxNormServicesFactory(op.i18n, path.join(dir, 'rx-classic.db'));
-  await rxMain.load();
   rxV2 = await loadSqliteV2Factory(op.i18n, path.join(dir, 'rx-v2.db'));
 }, 180000);
 
 afterAll(async () => {
   for (const f of [stored, memory, rxV2]) if (f) f.store.close();
-  if (rxMain && rxMain.close) await rxMain.close();
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -261,7 +237,7 @@ describe('SNOMED CT: the languages a text or display regex filter chooses from',
 
 describe('RxNorm text filter, as cs-rxnorm.js', () => {
   const rx = async (text) => {
-    const want = await search(rxMain, text);
+    const want = rxnormV1('filter-text', text); // cs-rxnorm.js's answer, recorded
     expect([text, await search(rxV2, text)]).toEqual([text, want]);
     return want;
   };

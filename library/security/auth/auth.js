@@ -2,8 +2,8 @@
 // One login for the whole server. Every module asks this who a request is - a person logged
 // in with a session cookie, or software presenting an API token - and what they may do.
 //
-//  - Users log in with a password, or with GitHub or Google. Anyone can make an account with
-//    GitHub or Google; it has no roles until the administrator gives it some. The administrator makes password
+//  - Users log in with a password, or with GitHub, Google or HL7. Anyone can make an account with
+//    GitHub, Google or HL7; it has no roles until the administrator gives it some. The administrator makes password
 //    accounts, and the password is set from a link that is emailed (and the same for a
 //    forgotten password). Passwords are at least 15 characters.
 //  - Roles: "administrator" is server wide, and passes every check. Modules define their own
@@ -13,7 +13,7 @@
 //  - Software uses API tokens, which a user issues (or the administrator issues for them) and
 //    which carry that user's roles.
 //  - Who is an administrator is said by the configuration (auth.administrators: email addresses
-//    github:{name} or google:{email}), and by the role granted on the users page.
+//    github:{name}, google:{email} or hl7:{email}), and by the role granted on the users page.
 //
 // It is a singleton (like html-server): require('library/security/auth') anywhere, and server.js
 // initializes it before any module. See library/security/auth/README.md.
@@ -42,6 +42,14 @@ const FLUSH_MS = 60 * 1000;
 // what each request has been worked out to be (a promise), so the question is asked once
 const PRINCIPALS = new WeakMap();
 const SESSION_COOKIE = 'fhirsmith.sid';
+// the CSRF token of the forms used before logging in (login, forgotten password, password
+// links), and the state of a GitHub/Google/HL7 login, are kept in signed cookies, not the session:
+// web crawlers following the login links made a session row for every page they fetched
+// (npm.fhir.org, 2026-12: 30,000 a day). A session is saved only once someone logs in
+const PRE_LOGIN_COOKIE = 'fhirsmith.pre';
+const PRE_LOGIN_MS = 24 * 60 * 60 * 1000;
+const OAUTH_COOKIE = 'fhirsmith.oauth';
+const COOKIE_NONCE = /^[A-Za-z0-9_-]{16,64}$/;
 // requests a minute from one address that bring a login or a token (auth.requestsPerMinute)
 const DEFAULT_REQUESTS_PER_MINUTE = 1000;
 
@@ -181,6 +189,8 @@ class Auth {
     this.mailer = null;
     this.roleDefs = new Map(); // module -> [{role, label, description, scope: {label, values()}}]
     this.moduleInfo = new Map(); // module -> {title, path, adminPages: [{label, path, description}]}
+    // notes the login pages show when the page being returned to is under a path (addLoginNote)
+    this.loginNotes = []; // [{path, html, text}]
     // the request a page is being made for, so the template's [%account%] can say who is logged in
     this.pageRequests = new AsyncLocalStorage();
     this.internalSecret = crypto.randomBytes(32).toString('base64url');
@@ -195,6 +205,32 @@ class Auth {
     this.csrf = (req, res, next) => (this._csrf ? this._csrf(req, res, next) : next());
     // pages a visitor reads: the token (and with it a session) only for someone logged in
     this.csrfIfLoggedIn = (req, res, next) => (this._csrf && this.currentUser(req) ? this._csrf(req, res, next) : next());
+    // the forms used before logging in (login, forgotten password, password links): for someone
+    // logged in, the session's token; for anyone else a token tied to a signed cookie, so
+    // showing the form saves no session (PRE_LOGIN_COOKIE). Put this.session before it
+    this.preLoginCsrf = (req, res, next) => {
+      if (!this._csrf || this.currentUser(req)) {
+        return this.csrf(req, res, next);
+      }
+      let nonce = this.readCookie(req, PRE_LOGIN_COOKIE);
+      const safe = req.method === 'GET' || req.method === 'HEAD';
+      if (!nonce || !COOKIE_NONCE.test(nonce)) {
+        if (!safe) {
+          return next(new Error('CSRF token missing'));
+        }
+        nonce = crypto.randomBytes(24).toString('base64url');
+        this.setCookie(res, PRE_LOGIN_COOKIE, nonce, PRE_LOGIN_MS);
+      }
+      const token = this.sign('csrf', nonce);
+      res.locals._csrf = token;
+      if (!safe) {
+        const sent = req.body && typeof req.body._csrf === 'string' ? req.body._csrf : '';
+        if (!this.sameSigned(sent, token)) {
+          return next(new Error('CSRF token mismatch'));
+        }
+      }
+      next();
+    };
     // the session and, for a logged in user, the CSRF token: for the pages of every module
     this.web = [this.session, this.csrfIfLoggedIn];
     this.form = express.urlencoded({ extended: false, limit: '64kb' });
@@ -233,9 +269,9 @@ class Auth {
     this.dbPath = dbPath;
     this.store = new AuthStore(dbPath, { bcryptCost: this.config.bcryptCost });
     this.linkMinutes = Number.isInteger(this.config.linkMinutes) && this.config.linkMinutes > 0 ? this.config.linkMinutes : DEFAULT_LINK_MINUTES;
-    // the login providers configured (library/security/auth/oauth.js): auth.github, auth.google
+    // the login providers configured (library/security/auth/oauth.js): auth.github, auth.google, auth.hl7
     this.providers = {};
-    for (const key of ['github', 'google']) {
+    for (const key of ['github', 'google', 'hl7']) {
       const c = this.config[key];
       if (c && typeof c.clientId === 'string' && c.clientId && typeof c.clientSecret === 'string' && c.clientSecret) {
         this.providers[key] = c;
@@ -243,6 +279,7 @@ class Auth {
     }
     this.github = this.providers.github || null;
     this.google = this.providers.google || null;
+    this.hl7 = this.providers.hl7 || null;
     this.applyConfiguredAdministrators();
     this.setupMiddleware();
     this.flushTimer = setInterval(() => {
@@ -255,7 +292,7 @@ class Auth {
     this.flushTimer.unref();
     this.initialized = true;
     const on = Object.keys(this.providers);
-    this.log.info(`Auth: users in ${dbPath}; ${on.length ? `logging in with ${on.join(' and ')}` : 'no GitHub or Google login (auth.github, auth.google)'}; ` +
+    this.log.info(`Auth: users in ${dbPath}; ${on.length ? `logging in with ${on.join(' and ')}` : 'no GitHub, Google or HL7 login (auth.github, auth.google, auth.hl7)'}; ` +
       `${this.mailer && this.mailer.configured() ? 'password links are emailed' : 'no email: password links are shown to the administrator'}`);
   }
 
@@ -286,14 +323,14 @@ class Auth {
   // ---- administrators from the configuration ----
 
   /**
-   * The configured administrators: {emails, github, google, githubIds, googleIds} (lower case).
-   * Only emails, GitHub names or ids (github:#{id}) and Google email addresses or ids
-   * (google:#{sub}): a bare login could be taken by anyone who makes an account with GitHub or
-   * Google first
+   * The configured administrators: {emails, github, google, hl7, githubIds, googleIds, hl7Ids}
+   * (lower case, but for the ids). Only emails, GitHub names or ids (github:#{id}), Google email
+   * addresses or ids (google:#{sub}) and HL7 email addresses (or usernames) or ids (hl7:#{id}):
+   * a bare login could be taken by anyone who makes an account with a provider first
    */
   configuredAdministrators() {
     const list = Array.isArray(this.config.administrators) ? this.config.administrators : [];
-    const out = { emails: new Set(), github: new Set(), google: new Set(), githubIds: new Set(), googleIds: new Set(), invalid: [] };
+    const out = { emails: new Set(), github: new Set(), google: new Set(), hl7: new Set(), githubIds: new Set(), googleIds: new Set(), hl7Ids: new Set(), invalid: [] };
     for (const raw of list) {
       if (typeof raw !== 'string' || !raw.trim()) {
         continue;
@@ -303,10 +340,14 @@ class Auth {
         out.githubIds.add(v.substring(8));
       } else if (/^google:#\S+$/.test(v)) {
         out.googleIds.add(raw.trim().substring(8)); // Google's ids are case sensitive
+      } else if (/^hl7:#[A-Za-z0-9]+$/.test(v)) {
+        out.hl7Ids.add(raw.trim().substring(5)); // so are Salesforce's
       } else if (v.startsWith('github:') && v.length > 7 && !v.includes('#')) {
         out.github.add(v.substring(7));
       } else if (v.startsWith('google:') && /^[^\s@]+@[^\s@]+$/.test(v.substring(7))) {
         out.google.add(v.substring(7));
+      } else if (v.startsWith('hl7:') && /^[^\s@]+@[^\s@]+$/.test(v.substring(4))) {
+        out.hl7.add(v.substring(4));
       } else if (/^[^\s@]+@[^\s@]+$/.test(v)) {
         out.emails.add(v);
       } else {
@@ -324,14 +365,15 @@ class Auth {
     if (user.email && admins.emails.has(user.email.toLowerCase())) {
       return true;
     }
-    // only an account GitHub or Google has vouched for (a github_id, a google_id) matches
+    // only an account GitHub, Google or HL7 has vouched for (a github_id, google_id, hl7_id) matches
     return this.matchesProvider(user, 'github', user.github_id, admins.githubIds, admins.github) ||
-      this.matchesProvider(user, 'google', user.google_id, admins.googleIds, admins.google);
+      this.matchesProvider(user, 'google', user.google_id, admins.googleIds, admins.google) ||
+      this.matchesProvider(user, 'hl7', user.hl7_id, admins.hl7Ids, admins.hl7);
   }
 
   /**
    * Does a user's identity with a provider match an entry of auth.administrators? An id entry
-   * ({provider}:#{id}) matches that id. A name entry (github:{name}, google:{email}) is tied to
+   * ({provider}:#{id}) matches that id. A name entry (github:{name}, google:{email}, hl7:{email}) is tied to
    * the provider id of the first account that matches it (store.adminPin), and from then on
    * matches that id, whatever the account is called now: a GitHub user who renames keeps it,
    * and whoever takes the old name doesn't get it
@@ -381,15 +423,15 @@ class Auth {
       }
     }
     for (const bad of admins.invalid) {
-      this.log.warn(`Auth: auth.administrators entry '${bad}' is neither an email address, github:{name}, github:#{id}, google:{email} nor google:#{id} - ignored`);
+      this.log.warn(`Auth: auth.administrators entry '${bad}' is neither an email address, github:{name}, github:#{id}, google:{email}, google:#{id}, hl7:{email} nor hl7:#{id} - ignored`);
     }
     // an entry taken out of the configuration lets go of the account it was tied to
-    const entries = [...[...admins.github].map(h => `github:${h}`), ...[...admins.google].map(h => `google:${h}`)];
+    const entries = [...[...admins.github].map(h => `github:${h}`), ...[...admins.google].map(h => `google:${h}`), ...[...admins.hl7].map(h => `hl7:${h}`)];
     const dropped = this.store.dropAdminPinsExcept(entries);
     if (dropped > 0) {
       this.log.info(`Auth: forgot the accounts of ${dropped} auth.administrators entr${dropped === 1 ? 'y' : 'ies'} no longer configured`);
     }
-    if (admins.emails.size + admins.github.size + admins.google.size + admins.githubIds.size + admins.googleIds.size === 0) {
+    if (admins.emails.size + admins.github.size + admins.google.size + admins.hl7.size + admins.githubIds.size + admins.googleIds.size + admins.hl7Ids.size === 0) {
       this.log.warn('Auth: no administrators are configured (auth.administrators) - nobody can manage users unless one has been given the role');
     }
   }
@@ -402,11 +444,13 @@ class Auth {
       this.log.warn('Auth: no auth.sessionSecret configured - using a random one, so logins will not survive a restart ' +
         '(and, under the launcher, are not shared between processes)');
     }
+    // signs the session cookie, and the cookies used before logging in
+    this.cookieSecret = this.config.sessionSecret || crypto.randomBytes(64).toString('hex');
     this.sessionStore = new SqliteSessionStore({ db: betterSqlite(this.store.db), table: 'sessions' });
     this._session = session({
       name: SESSION_COOKIE,
       store: this.sessionStore,
-      secret: this.config.sessionSecret || crypto.randomBytes(64).toString('hex'),
+      secret: this.cookieSecret,
       resave: false,
       saveUninitialized: false,
       cookie: {
@@ -497,6 +541,67 @@ class Auth {
   /** Headers that make an in-process request (library dispatch) this server itself */
   internalHeaders() {
     return { [INTERNAL_HEADER]: this.internalSecret };
+  }
+
+  // ---- signed cookies (used before logging in: PRE_LOGIN_COOKIE, OAUTH_COOKIE) ----
+
+  /** An HMAC of value, for one purpose, with the cookie secret */
+  sign(purpose, value) {
+    return crypto.createHmac('sha256', this.cookieSecret || this.internalSecret).update(purpose + '\n' + value).digest('base64url');
+  }
+
+  sameSigned(a, b) {
+    return typeof a === 'string' && typeof b === 'string' && a.length === b.length &&
+      crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  }
+
+  /** A cookie the request sent, or null */
+  readCookie(req, name) {
+    for (const part of String(req.headers.cookie || '').split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0 && part.substring(0, i).trim() === name) {
+        try {
+          return decodeURIComponent(part.substring(i + 1).trim());
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Set (maxAge > 0) or clear (0) one of the cookies used before logging in */
+  setCookie(res, name, value, maxAge) {
+    const options = { path: '/', httpOnly: true, sameSite: 'lax', secure: this.config.cookieSecure ?? true };
+    if (maxAge > 0) {
+      res.cookie(name, value, { ...options, maxAge });
+    } else {
+      res.clearCookie(name, options);
+    }
+  }
+
+  /** Keep data (JSON) in a signed cookie, for maxAge ms */
+  setSignedCookie(res, name, data, maxAge) {
+    const value = Buffer.from(JSON.stringify(data)).toString('base64url');
+    this.setCookie(res, name, value + '.' + this.sign(name, value), maxAge);
+  }
+
+  /** What setSignedCookie kept, if the request sent it unchanged (else null); the cookie is cleared */
+  takeSignedCookie(req, res, name) {
+    const raw = this.readCookie(req, name);
+    if (!raw) {
+      return null;
+    }
+    this.setCookie(res, name, '', 0);
+    const dot = raw.lastIndexOf('.');
+    if (dot <= 0 || !this.sameSigned(raw.substring(dot + 1), this.sign(name, raw.substring(0, dot)))) {
+      return null;
+    }
+    try {
+      return JSON.parse(Buffer.from(raw.substring(0, dot), 'base64url').toString('utf8'));
+    } catch {
+      return null;
+    }
   }
 
   // ---- guards ----
@@ -767,15 +872,15 @@ class Auth {
     if (s.users === 0) {
       return '';
     }
-    const how = c => [[c.password, 'with a password'], [c.github, 'with GitHub'], [c.google, 'with Google']].filter(([n]) => n > 0).map(([n, w]) => `${n} ${w}`);
-    const total = c => c.password + c.github + c.google;
+    const how = c => [[c.password, 'with a password'], [c.github, 'with GitHub'], [c.google, 'with Google'], [c.hl7, 'with HL7']].filter(([n]) => n > 0).map(([n, w]) => `${n} ${w}`);
+    const total = c => c.password + c.github + c.google + c.hl7;
     const logins = total(s.logins);
     const known = total(s.failed);
     const failed = known + s.failedUnknown;
     const sentences = [];
     const first = `${plural(logins, 'login')}${logins > 0 && how(s.logins).length > 1 ? ` (${how(s.logins).join(', ')})` : ''}.`;
     sentences.push(first.charAt(0).toUpperCase() + first.slice(1));
-    // failed logins altogether, and by account. (A GitHub or Google login that was cancelled or
+    // failed logins altogether, and by account. (A GitHub, Google or HL7 login that was cancelled or
     // abandoned isn't one: only a wrong password, or a disabled account, is)
     if (failed === 0) {
       sentences.push('No failed logins.');
@@ -873,6 +978,25 @@ class Auth {
     return (LOGIN_FOR[kind] || 'this').replace('{n}', this.anonymousMaxRows().toLocaleString('en-US')).replace('{old}', tools);
   }
 
+  /**
+   * A note for the login pages (the page asking someone to log in, and /auth/login) when the page
+   * they'll come back to is under path: e.g. the XIG says the whole index can be downloaded instead.
+   * Software told to log in (refuseAnonymous, not HTML) gets the text
+   * @param {string} path - a path on this server ('/xig': /xig and everything under it)
+   * @param {string} html - the note, as HTML (the module's own text: not escaped)
+   * @param {string} text - the same as plain text, for software
+   */
+  addLoginNote(path, html, text) {
+    this.loginNotes = this.loginNotes.filter(n => n.path !== path);
+    this.loginNotes.push({ path, html, text });
+  }
+
+  /** The login notes for a page on this server (addLoginNote) */
+  loginNotesFor(url) {
+    const path = String(url || '').split(/[?#]/)[0];
+    return this.loginNotes.filter(n => path === n.path || path.startsWith(n.path.endsWith('/') ? n.path : n.path + '/'));
+  }
+
   /** Why a kind of request needs a login, in a sentence */
   whyLoginFor(kind) {
     if (kind === 'old-tool') {
@@ -921,6 +1045,9 @@ class Auth {
       text = `To get ${what} from this server, log in: send an API token (Authorization: Bearer {token}). ${this.whyLoginFor(kind)} ${how}`;
     }
     text += hint ? `. ${hint}` : '';
+    for (const n of this.loginNotesFor(req.originalUrl)) {
+      text += ` ${n.text}`;
+    }
     if (as === 'fhir-xml') {
       res.setHeader('Content-Type', 'application/fhir+xml');
       return res.send('<?xml version="1.0" encoding="UTF-8"?>\n<OperationOutcome xmlns="http://hl7.org/fhir"><issue>' +
@@ -1000,7 +1127,8 @@ class Auth {
     }
     // from the /auth pages (the login page, a password link), not back to them
     const url = typeof req.originalUrl === 'string' && !req.originalUrl.startsWith('/auth/') ? this.loginUrl(req) : '/auth/login';
-    return `<a href="${escape(url)}" style="color: gold">Login</a>`;
+    // nofollow: crawlers followed this link from every page, each with its own ?return=
+    return `<a href="${escape(url)}" rel="nofollow" style="color: gold">Login</a>`;
   }
 
   sendError(req, res, status, message) {
@@ -1008,4 +1136,4 @@ class Auth {
   }
 }
 
-module.exports = { LOGIN_FOR, EXPENSIVE, WHY_LOGIN, Auth, Principal, presentedToken, safeReturn, isLocalUrl, redirectBack, SERVER, ADMINISTRATOR, BY_CONFIGURATION, MIN_PASSWORD, INTERNAL_HEADER, SESSION_COOKIE };
+module.exports = { PRE_LOGIN_COOKIE, OAUTH_COOKIE, LOGIN_FOR, EXPENSIVE, WHY_LOGIN, Auth, Principal, presentedToken, safeReturn, isLocalUrl, redirectBack, SERVER, ADMINISTRATOR, BY_CONFIGURATION, MIN_PASSWORD, INTERNAL_HEADER, SESSION_COOKIE };

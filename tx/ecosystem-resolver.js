@@ -51,6 +51,16 @@ const RETRY_MS = 5 * 60 * 1000; // a refresh that failed is tried again after th
 const MAX_ANSWERS = 10000; // the most answers (to $lookup and $validate-code) kept
 const MAX_KNOWN = 1000; // the most entries kept in each of the caches of what the registry and the servers say (#known)
 const MAX_REDIRECTS = 5;
+// the code of the error for a redirect not followed because the request has credentials: noAnswer
+// looks for it (in the chain of causes), not for the message's wording
+const CREDENTIAL_REDIRECT_REFUSED = 'ERR_CREDENTIAL_REDIRECT_REFUSED';
+
+/** A redirect not followed, since the request has credentials (see CREDENTIAL_REDIRECT_REFUSED) */
+function credentialRedirectRefused(message) {
+  const error = new Error(message);
+  error.code = CREDENTIAL_REDIRECT_REFUSED;
+  return error;
+}
 // how long an https:// try may wait for the answer to start, for a server given as http://
 // whose https:// hasn't been tried yet: one that doesn't answer on https at all isn't waited on
 // for the whole timeout before http:// is tried (never more than the timeout itself)
@@ -465,12 +475,19 @@ class EcosystemResolver {
 
   /**
    * Whether an error from axios means the server didn't answer at all (so the other scheme is
-   * worth trying): not an answer it didn't like, not a response that was too big, and not an
-   * address the SSRF guard refused (which the other scheme would be refused too)
+   * worth trying): not an answer it didn't like, not a response that was too big, not an
+   * address the SSRF guard refused, and not a credentialed redirect that was refused (which
+   * must never fall back to plaintext http://: see credentialRedirectRefused)
    */
   static noAnswer(e) {
     if (!e || e.response) {
       return false;
+    }
+    // follow-redirects wraps what beforeRedirect throws (ERR_FR_REDIRECTION_FAILURE), and axios wraps that
+    for (let c = e; c; c = c.cause) {
+      if (c.code === CREDENTIAL_REDIRECT_REFUSED) {
+        return false;
+      }
     }
     const message = String(e.message || '');
     if (/maxContentLength|Blocked request to non-public address/.test(message)) {
@@ -482,7 +499,23 @@ class EcosystemResolver {
   async #send(config, sameHost, headerTimeoutMs = this.timeoutMs) {
     // the deadline covers the whole request; axios's timeout only the wait for the headers
     const deadline = requestDeadline(this.timeoutMs);
-    const host = new URL(config.url).hostname;
+    const origin = new URL(config.url);
+    const normalizeHost = (h) => String(h || '').replace(/^\[|\]$/g, '').toLowerCase();
+    const effectivePort = (proto, port) => {
+      if (port !== undefined && port !== null && String(port) !== '') {
+        return String(port);
+      }
+      if (proto === 'https:') {
+        return '443';
+      }
+      if (proto === 'http:') {
+        return '80';
+      }
+      return '';
+    };
+    const originHost = normalizeHost(origin.hostname);
+    const originProtocol = origin.protocol.toLowerCase();
+    const originPort = effectivePort(originProtocol, origin.port);
     try {
       return await axios.request({
         ...config,
@@ -491,8 +524,22 @@ class EcosystemResolver {
         maxContentLength: MAX_RESPONSE_BYTES,
         maxRedirects: MAX_REDIRECTS,
         beforeRedirect: (options) => {
-          if (sameHost && options.hostname !== host) {
-            throw new Error(`${config.url} redirects to another host (${options.hostname}): not followed, since the request has credentials`);
+          if (!sameHost) {
+            return;
+          }
+          const targetHost = normalizeHost(options.hostname);
+          const targetProtocol = String(options.protocol || originProtocol).toLowerCase();
+          const targetPort = effectivePort(targetProtocol, options.port);
+          if (targetHost !== originHost) {
+            throw credentialRedirectRefused(`${config.url} redirects to another host (${options.hostname}): not followed, since the request has credentials`);
+          }
+          if (originProtocol === 'https:' && targetProtocol !== 'https:') {
+            throw credentialRedirectRefused(`${config.url} redirects to ${targetProtocol} (downgrade): not followed, since the request has credentials`);
+          }
+          const isDefaultHttpToHttpsUpgrade = originProtocol === 'http:' && originPort === '80'
+            && targetProtocol === 'https:' && targetPort === '443';
+          if (targetPort !== originPort && !isDefaultHttpToHttpsUpgrade) {
+            throw credentialRedirectRefused(`${config.url} redirects to another port (${targetPort}): not followed, since the request has credentials`);
           }
         }
       });
@@ -621,27 +668,24 @@ class EcosystemResolver {
   }
 
   /**
-   * The servers in a list from the registry that can be used, in the registry's order. A
-   * candidate the registry says doesn't have the content (from its TerminologyCapabilities) isn't
-   * used; an authoritative server is, whatever it says: a server that provides services for a code
-   * system it says it has no content for (because it holds the concepts in its own tables) has to
-   * be registered as authoritative for it
+   * The servers in a list from the registry that can be used, in the registry's order, except
+   * that candidates that say they have only a fragment of the code system come after the others.
+   * A server is a candidate because it lists the code system in its TerminologyCapabilities, and
+   * that says it supports it, whatever content it reports
    */
   async chooseServers(list, authoritative, opContext = null) {
     const result = [];
+    const fragments = [];
     for (const s of list || []) {
       if (!s.url || this.isExcludedServer(s.url)) {
         continue;
       }
-      if (!authoritative && s.content && !EcosystemResolver.isUsableContent(s.content)) {
-        continue;
-      }
       const open = (s.open || s.security === 'open') && !s.token;
       if (open || this.credentials.hasCredentials(await this.serverCode(s.url, opContext))) {
-        result.push({ url: s.url, authoritative });
+        (!authoritative && s.content === 'fragment' ? fragments : result).push({ url: s.url, authoritative });
       }
     }
-    return result;
+    return result.concat(fragments);
   }
 
   /**
@@ -669,13 +713,11 @@ class EcosystemResolver {
    * asked).
    *
    * What the server says in its TerminologyCapabilities comes first: if it lists the code system,
-   * and doesn't say that the content is anything other than complete or fragment, the versions it
-   * lists there are the answer. Otherwise - it doesn't list it, or says the content isn't there, or
-   * there's no TerminologyCapabilities - the server's CodeSystem resources for it are searched for,
-   * and the versions with complete or fragment content are the answer (searchVersions).
-   *
-   * For a server that's authoritative for the code system, what it says about the content isn't
-   * looked at (see chooseServers)
+   * the versions it lists there are the answer - listing a version says the server supports it,
+   * whatever content it reports. Otherwise - it doesn't list it, or there's no
+   * TerminologyCapabilities - the server's CodeSystem resources for it are searched for, and the
+   * versions with complete or fragment content (any content, for a server that's authoritative
+   * for it) are the answer (searchVersions)
    *
    * @param {string} server
    * @param {string} system
@@ -686,7 +728,7 @@ class EcosystemResolver {
   async listVersions(server, system, opContext = null, authoritative = false) {
     const caps = await this.codeSystemsOf(server, opContext);
     const entry = caps ? caps.get(system) : null;
-    if (entry && (authoritative || entry.content === undefined || EcosystemResolver.isUsableContent(entry.content))) {
+    if (entry) {
       return entry.versions;
     }
     const failure = caps ? null : this.#failureOf(this.versions, server);

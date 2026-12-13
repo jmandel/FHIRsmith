@@ -1,0 +1,88 @@
+name: Install check
+
+# Installs the dependencies on Linux, macOS and Windows and verifies that no tar older than 8
+# is installed and all core & native modules load cleanly. Runs when dependencies change.
+on:
+  push:
+    paths:
+      - package.json
+      - package-lock.json
+      - library/sql/node-sqlite.js
+      - library/sql/better-sqlite3.js
+      - .github/workflows/install-check.yml
+  pull_request:
+    paths:
+      - package.json
+      - package-lock.json
+      - library/sql/node-sqlite.js
+      - library/sql/better-sqlite3.js
+      - .github/workflows/install-check.yml
+  workflow_dispatch:
+
+jobs:
+  install:
+    name: Install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check no tar older than 8 is installed
+        run: |
+          node -e '
+            const fs = require("fs"), path = require("path");
+            const found = [];
+            (function look(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (!entry.isDirectory()) continue;
+                const sub = path.join(dir, entry.name);
+                if (entry.name.startsWith("@")) { look(sub); continue; }
+                const manifest = path.join(sub, "package.json");
+                if (fs.existsSync(manifest)) {
+                  const { name, version } = JSON.parse(fs.readFileSync(manifest, "utf8"));
+                  if (name === "tar") found.push({ version, sub });
+                }
+                if (fs.existsSync(path.join(sub, "node_modules"))) look(path.join(sub, "node_modules"));
+              }
+            })("node_modules");
+            for (const { version, sub } of found) console.log(`tar ${version} in ${sub}`);
+            const old = found.filter(({ version }) => parseInt(version, 10) < 8);
+            if (found.length === 0 || old.length > 0) { console.error("expected tar 8 or later, and nothing older"); process.exit(1); }
+          '
+
+      - name: Load core and native modules
+        run: |
+          node -e '
+            const { RoaringBitmap32 } = require("roaring-js");
+            console.log("roaring-js", new RoaringBitmap32([1, 2, 3]).size);
+            const SyncDB = require("./library/sql/better-sqlite3");
+            const sdb = new SyncDB(":memory:");
+            console.log("node:sqlite sync", sdb.prepare("select sqlite_version() v").get().v);
+            sdb.close();
+            const { SqliteDatabase, SqliteWorkerPool } = require("./library/sql/node-sqlite");
+            const ndb = new SqliteDatabase(":memory:");
+            console.log("node:sqlite db", ndb.get("select sqlite_version() v").v);
+            ndb.close();
+            require("bcrypt").hashSync("x", 4);
+            SqliteWorkerPool.open(":memory:", { size: 1, readOnly: false }).then(async (pool) => {
+              console.log("node:sqlite pool", (await pool.get("select sqlite_version() v")).v);
+              await pool.close();
+            });
+          '

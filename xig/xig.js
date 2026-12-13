@@ -10,14 +10,12 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 const cron = require('node-cron');
-const sqlite3 = require('sqlite3').verbose();
 const { EventEmitter } = require('events');
 const zlib = require('zlib');
 const htmlServer = require('../library/html/html-server');
 const folders = require('../library/server/folder-setup');
 const escape = require('escape-html');
-const { guarded } = require('../library/sql/sqlite-utilities');
-const { SqlitePool } = require('../library/sql/sqlite-pool');
+const { SqliteDatabase, SqliteWorkerPool } = require('../library/sql/node-sqlite');
 
 const Logger = require('../library/server/logger');
 const {describeCron} = require("../library/utils/cron-utilities");
@@ -34,6 +32,30 @@ const router = express.Router();
 const XIG_DB_URL = 'https://fhir.org/guides/stats/xig.db';
 const XIG_DB_PATH = folders.filePath('xig', 'xig.db');
 const TEMPLATE_PATH = path.join(__dirname, 'xig-template.html');
+
+// For the login pages (auth.addLoginNote): someone who wants the whole index should download it
+// once, not page through /xig (much cheaper for the server; npm.fhir.org, 2026-12)
+const XIG_DOWNLOAD_NOTE_HTML =
+  '<p><strong>Want the whole index?</strong> Rather than paging through it here, download it once: ' +
+  `<a href="${XIG_DB_URL}">xig.db</a> is the whole XIG as one SQLite database (a few GB), and any SQLite ` +
+  'client can query it locally. No login needed.</p>' +
+  '<p>The main tables:</p><ul>' +
+  '<li><code>Packages</code>: one row per package version (<code>PackageKey</code>, <code>PID</code> = id#version, ' +
+  '<code>Title</code>, <code>Canonical</code>, <code>Web</code>, <code>Realm</code>, <code>Auth</code>, and the FHIR version flags <code>R2</code>..<code>R6</code>)</li>' +
+  '<li><code>Resources</code>: one row per resource in those packages (<code>ResourceKey</code>, <code>PackageKey</code>, ' +
+  '<code>ResourceType</code>, <code>Id</code>, <code>Url</code>, <code>Version</code>, <code>Name</code>, <code>Title</code>, <code>Status</code>, ' +
+  '<code>Type</code>, <code>Kind</code>, <code>Description</code>, <code>Web</code> (its page), <code>Realm</code>, <code>Authority</code>)</li>' +
+  '<li><code>Contents</code>: the resource itself (<code>ResourceKey</code>, <code>Json</code>: gzipped JSON)</li>' +
+  '<li><code>DependencyList</code>: which resources use which (the resource <code>SourceKey</code> uses <code>TargetKey</code>)</li>' +
+  '<li><code>Categories</code>: (<code>ResourceKey</code>, <code>Mode</code>, <code>Code</code>), where <code>Mode</code> 1 is a terminology ' +
+  'source, 2 an extension context and 3 an extension type</li>' +
+  '<li><code>ExtensionDefns</code>, <code>ExtensionUsers</code> and <code>ExtensionUsages</code>: where each extension is used</li>' +
+  '</ul><p>For example, every extension and the package it is in:<br/><code>SELECT p.PID, r.Url FROM Resources r JOIN Packages p ' +
+  'ON p.PackageKey = r.PackageKey WHERE r.ResourceType = \'StructureDefinition\' AND r.Type = \'Extension\'</code></p>';
+const XIG_DOWNLOAD_NOTE_TEXT = `To go through the whole XIG, download it once instead of paging: ${XIG_DB_URL} is the whole index as ` +
+  'one SQLite database (no login needed). Main tables: Packages (one row per package version), Resources (one row per resource, ' +
+  'PackageKey to Packages), Contents (Json: the resource, gzipped), DependencyList (SourceKey uses TargetKey), ' +
+  'Categories (Mode 1 terminology source, 2 extension context, 3 extension type).';
 
 // Global database instance
 let xigDb = null;
@@ -600,18 +622,13 @@ function countResources(queryParams) {
   return listCache.get('count ' + filterKey(queryParams), () => queryResourceCount(queryParams), () => 16);
 }
 
-function queryResourceCount(queryParams) {
+async function queryResourceCount(queryParams) {
   const { query, params } = buildSecureResourceCountQuery(queryParams);
-  return new Promise((resolve, reject) => {
-    if (!xigDb) {
-      resolve(0);
-      return;
-    }
-    xigDb.get(query, params, guarded(reject, (err, row) => {
-      if (err) reject(err);
-      else resolve(row ? row.total : 0);
-    }));
-  });
+  if (!xigDb) {
+    return 0;
+  }
+  const row = await xigDb.get(query, params);
+  return row ? row.total : 0;
 }
 
 function buildPaginationUrl(baseUrl, params) {
@@ -752,12 +769,7 @@ async function buildResourceTable(queryParams, resourceCount, offset = 0, loginU
     parts.push('<th>Usage #</th>');
     parts.push('</tr>');
 
-    const resourceRows = await new Promise((resolve, reject) => {
-      xigDb.all(resourceQuery, qp, guarded(reject, (err, rows) => {
-        if (err) reject(err);
-        else resolve(rows || []);
-      }));
-    });
+    const resourceRows = await xigDb.all(resourceQuery, qp);
 
     // Determine resource type prefix for links
     let resourceTypePrefix = '';
@@ -898,12 +910,7 @@ async function buildResourceTable(queryParams, resourceCount, offset = 0, loginU
 
 async function fetchResourceRows(queryParams, offset = 0, limit = PAGE_SIZE) {
   const { query: resourceQuery, params: qp } = buildSecureResourceQuery(queryParams, offset, limit);
-  return new Promise((resolve, reject) => {
-    xigDb.all(resourceQuery, qp, guarded(reject, (err, rows) => {
-      if (err) reject(err);
-      else resolve(rows || []);
-    }));
-  });
+  return xigDb.all(resourceQuery, qp);
 }
 
 function rowToObject(row, queryParams) {
@@ -1056,12 +1063,8 @@ async function querySummaryStats(queryParams, baseUrl) {
       }
       const sql = `SELECT COUNT(*) as count FROM Resources ${where} AND ${version} = 1`;
 
-      const count = await new Promise((resolve, reject) => {
-        xigDb.get(sql, params, guarded(reject, (err, row) => {
-          if (err) reject(err);
-          else resolve(row ? row.count : 0);
-        }));
-      });
+      const row = await xigDb.get(sql, params);
+      const count = row ? row.count : 0;
 
       const linkUrl = buildVersionLinkUrl(baseUrl, queryParams, version);
       html += `<li><a href="${linkUrl}">${escape(version)}</a>: ${count.toLocaleString()}</li>`;
@@ -1076,12 +1079,7 @@ async function querySummaryStats(queryParams, baseUrl) {
 
     const sql = `SELECT Authority, COUNT(*) as count FROM Resources ${where} GROUP BY Authority ORDER BY Authority`;
 
-    const authorityResults = await new Promise((resolve, reject) => {
-      xigDb.all(sql, params, guarded(reject, (err, rows) => {
-        if (err) reject(err);
-        else resolve(rows || []);
-      }));
-    });
+    const authorityResults = await xigDb.all(sql, params);
 
     authorityResults.forEach(row => {
       const authority = row.Authority;
@@ -1104,12 +1102,7 @@ async function querySummaryStats(queryParams, baseUrl) {
 
     const sql = `SELECT Realm, COUNT(*) as count FROM Resources ${where} GROUP BY Realm ORDER BY Realm`;
 
-    const realmResults = await new Promise((resolve, reject) => {
-      xigDb.all(sql, params, guarded(reject, (err, rows) => {
-        if (err) reject(err);
-        else resolve(rows || []);
-      }));
-    });
+    const realmResults = await xigDb.all(sql, params);
 
     var c = 0;
     realmResults.forEach(row => {
@@ -1763,32 +1756,26 @@ function downloadFile(url, destination, maxRedirects = 5) {
   });
 }
 
-function validateDatabaseFile(filePath) {
-  return new Promise((resolve, reject) => {
-    if (!fs.existsSync(filePath)) {
-      reject(new Error('Database file does not exist'));
-      return;
-    }
+async function validateDatabaseFile(filePath) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error('Database file does not exist');
+  }
 
-    // Try to open the SQLite database to validate it
-    const testDb = new sqlite3.Database(filePath, sqlite3.OPEN_READONLY, (err) => {
-      if (err) {
-        reject(new Error(`Invalid SQLite database: ${err.message}`));
-        return;
-      }
-
-      // Try a simple query to ensure the database is accessible
-      testDb.get("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1", guarded(reject, (err) => {
-        testDb.close();
-
-        if (err) {
-          reject(new Error(`Database validation failed: ${err.message}`));
-        } else {
-          resolve();
-        }
-      }));
-    });
-  });
+  // Try to open the SQLite database to validate it (on this thread: a quick look)
+  let testDb;
+  try {
+    testDb = new SqliteDatabase(filePath, { readOnly: true });
+  } catch (err) {
+    throw new Error(`Invalid SQLite database: ${err.message}`);
+  }
+  try {
+    // Try a simple query to ensure the database is accessible
+    testDb.get("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1");
+  } catch (err) {
+    throw new Error(`Database validation failed: ${err.message}`);
+  } finally {
+    testDb.close();
+  }
 }
 
 async function loadConfigCache() {
@@ -1812,17 +1799,7 @@ async function loadConfigCache() {
     };
 
     // Helper function for simple queries
-    const executeQuery = (sql, params = []) => {
-      return new Promise((resolve, reject) => {
-        xigDb.all(sql, params, guarded(reject, (err, rows) => {
-          if (err) {
-            reject(err);
-          } else {
-            resolve(rows);
-          }
-        }));
-      });
-    };
+    const executeQuery = (sql, params = []) => xigDb.all(sql, params);
 
     // Load metadata
     const metadataRows = await executeQuery('SELECT Name, Value FROM Metadata');
@@ -1966,9 +1943,11 @@ function initializeDatabase() {
       return;
     }
 
-    // Several connections (library/sql/sqlite-pool.js): one runs one query at a time, and a crawler
-    // paging deep into the lists queued every XIG request behind its slow pages (npm.fhir.org)
-    SqlitePool.open(XIG_DB_PATH, { size: xigSettings.connections }).then(async (pool) => {
+    // Several connections, each on its own worker thread (library/sql/node-sqlite.js
+    // SqliteWorkerPool): the queries run off the event loop, and one runs one query at a time, so a
+    // crawler paging deep into the lists only holds up the rest when every worker is busy (npm.fhir.org)
+    const size = Number.isInteger(xigSettings.connections) && xigSettings.connections > 0 ? xigSettings.connections : 4;
+    SqliteWorkerPool.open(XIG_DB_PATH, { size }).then(async (pool) => {
       xigDb = pool;
       try {
         await loadConfigCache();
@@ -2023,15 +2002,14 @@ async function updateXigDatabase(trigger = 'manual') {
     entry.status = 'validated';
 
     if (xigDb) {
-      await new Promise((resolve, reject) => {
-        xigDb.close(guarded(reject, (err) => {
-          if (err) {
-            xigLog.warn(`Warning: Error closing existing database: ${err.message}`);
-          }
-          xigDb = null;
-          resolve();
-        }));
-      });
+      // the queries running finish first; any that come while it closes see no database
+      const db = xigDb;
+      xigDb = null;
+      try {
+        await db.close();
+      } catch (err) {
+        xigLog.warn(`Warning: Error closing existing database: ${err.message}`);
+      }
     }
 
     if (fs.existsSync(XIG_DB_PATH)) {
@@ -2115,12 +2093,15 @@ function getDatabaseTableCounts() {
   if (tableCountCache.db !== xigDb) {
     const db = xigDb;
     let failed = false;
-    const count = (table) => new Promise((resolve) => {
-      db.get(`SELECT COUNT(*) as count FROM ${table}`, [], (err, row) => {
-        failed = failed || Boolean(err) || !row;
-        resolve(err || !row ? 0 : row.count);
+    const count = (table) => Promise.resolve(db.get(`SELECT COUNT(*) as count FROM ${table}`, [])).then(
+      (row) => {
+        failed = failed || !row;
+        return row ? row.count : 0;
+      },
+      () => {
+        failed = true;
+        return 0;
       });
-    });
     const counts = Promise.all([count('Packages'), count('Resources')])
       .then(([packages, resources]) => {
         if (failed && tableCountCache.counts === counts) {
@@ -2340,30 +2321,22 @@ function buildStatsTable(statsData) {
   return html;
 }
 
-function getDatabaseInfo() {
-  return new Promise((resolve, reject) => {
-    if (!xigDb) {
-      resolve({
-        connected: false,
-        lastModified: fs.existsSync(XIG_DB_PATH) ? fs.statSync(XIG_DB_PATH).mtime : null,
-        fileSize: fs.existsSync(XIG_DB_PATH) ? fs.statSync(XIG_DB_PATH).size : 0
-      });
-      return;
-    }
+async function getDatabaseInfo() {
+  if (!xigDb) {
+    return {
+      connected: false,
+      lastModified: fs.existsSync(XIG_DB_PATH) ? fs.statSync(XIG_DB_PATH).mtime : null,
+      fileSize: fs.existsSync(XIG_DB_PATH) ? fs.statSync(XIG_DB_PATH).size : 0
+    };
+  }
 
-    xigDb.get("SELECT COUNT(*) as tableCount FROM sqlite_master WHERE type='table'", guarded(reject, (err, row) => {
-      if (err) {
-        reject(err);
-      } else {
-        resolve({
-          connected: true,
-          tableCount: row.tableCount,
-          lastModified: fs.existsSync(XIG_DB_PATH) ? fs.statSync(XIG_DB_PATH).mtime : null,
-          fileSize: fs.existsSync(XIG_DB_PATH) ? fs.statSync(XIG_DB_PATH).size : 0
-        });
-      }
-    }));
-  });
+  const row = await xigDb.get("SELECT COUNT(*) as tableCount FROM sqlite_master WHERE type='table'");
+  return {
+    connected: true,
+    tableCount: row.tableCount,
+    lastModified: fs.existsSync(XIG_DB_PATH) ? fs.statSync(XIG_DB_PATH).mtime : null,
+    fileSize: fs.existsSync(XIG_DB_PATH) ? fs.statSync(XIG_DB_PATH).size : 0
+  };
 }
 
 function getRequestedFormat(req) {
@@ -2822,12 +2795,7 @@ router.get('/resource/:packagePid/:resourceType/:resourceId', async (req, res) =
           WHERE PackageKey = ? AND ResourceType = ? AND Id = ?
       `;
 
-      const resourceData = await new Promise((resolve, reject) => {
-        xigDb.get(resourceQuery, [packageObj.PackageKey, resourceType, resourceId], guarded(reject, (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        }));
-      });
+      const resourceData = await xigDb.get(resourceQuery, [packageObj.PackageKey, resourceType, resourceId]);
 
       if (!resourceData) {
         return res.status(404).send(renderPage('Resource Not Found',
@@ -2994,16 +2962,12 @@ const RESOURCE_LISTS = {
   examples: 'examplesOffset'
 };
 
-function dbGet(sql, params) {
-  return new Promise((resolve, reject) => {
-    xigDb.get(sql, params, guarded(reject, (err, row) => err ? reject(err) : resolve(row)));
-  });
+async function dbGet(sql, params) {
+  return xigDb.get(sql, params);
 }
 
-function dbAll(sql, params) {
-  return new Promise((resolve, reject) => {
-    xigDb.all(sql, params, guarded(reject, (err, rows) => err ? reject(err) : resolve(rows || [])));
-  });
+async function dbAll(sql, params) {
+  return xigDb.all(sql, params);
 }
 
 // One page of a list: how many rows there are, and the PAGE_SIZE of them from offset.
@@ -3179,10 +3143,15 @@ function buildDependencyTable(dependencies) {
   return html;
 }
 
-// The resource's stored JSON, still gzipped, or null
+// The resource's stored JSON, still gzipped, or null. A Buffer: node:sqlite gives a BLOB as a
+// Uint8Array (wrapped here, not copied)
 async function loadResourceBlob(resourceKey) {
   const row = await dbGet('SELECT Json FROM Contents WHERE ResourceKey = ?', [resourceKey]);
-  return row && row.Json ? row.Json : null;
+  if (!row || !row.Json) {
+    return null;
+  }
+  const json = row.Json;
+  return Buffer.isBuffer(json) ? json : Buffer.from(json.buffer, json.byteOffset, json.byteLength);
 }
 
 // The uncompressed size of gzipped data, from its trailer (the size mod 2^32, which is
@@ -3423,6 +3392,7 @@ async function initializeXigModule(stats, xigConfig) {
     globalStats = stats;
     setXigSettings(xigConfig);
     loadTemplate();
+    auth.addLoginNote('/xig', XIG_DOWNLOAD_NOTE_HTML, XIG_DOWNLOAD_NOTE_TEXT);
 
     await initializeDatabase();
 
@@ -3569,8 +3539,7 @@ async function dailyReport({since, now}) {
     sentences.push('The database is not open: it could not be accessed.');
   } else {
     try {
-      const row = await new Promise((resolve, reject) =>
-        xigDb.get('SELECT COUNT(*) AS n FROM Resources', [], guarded(reject, (err, row) => err ? reject(err) : resolve(row))));
+      const row = await xigDb.get('SELECT COUNT(*) AS n FROM Resources', []);
       sentences.push(`The database holds ${plural(row.n, 'resource')}.`);
     } catch (e) {
       sentences.push(`The database could not be accessed: ${e.message}.`);
@@ -3579,21 +3548,17 @@ async function dailyReport({since, now}) {
   return sentences.join(' ');
 }
 
-function shutdown() {
-  return new Promise((resolve, reject) => {
-    if (xigDb) {
-      xigDb.close(guarded(reject, (err) => {
-        if (err) {
-          xigLog.error(`Error closing XIG database: ${err.message}`);
-        } else {
-          xigLog.error('XIG database connection closed');
-        }
-        resolve();
-      }));
-    } else {
-      resolve();
+async function shutdown() {
+  if (xigDb) {
+    const db = xigDb;
+    xigDb = null;
+    try {
+      await db.close();
+      xigLog.info('XIG database connection closed');
+    } catch (err) {
+      xigLog.error(`Error closing XIG database: ${err.message}`);
     }
-  });
+  }
 }
 
 // Export everything

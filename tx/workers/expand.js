@@ -11,7 +11,7 @@
 const { supplementProperties } = require('../library/supplement-properties');
 const { TerminologyWorker } = require('./worker');
 const {TxParameters} = require("../params");
-const {Designations, SearchFilterText} = require("../library/designations");
+const {Designations, DesignationUse, SearchFilterText} = require("../library/designations");
 const { storedExpansionIssue } = require("../library/stored-expansion");
 const {Extensions} = require("../library/extensions");
 const {getValuePrimitive, getValueName, validateParameter} = require("../../library/utils/utilities");
@@ -22,6 +22,8 @@ const ValueSet = require("../library/valueset");
 const {VersionUtilities} = require("../../library/fhir/version-utilities");
 const {debugLog} = require("../operation-context");
 const { splitFilters, supplementFilter } = require('./supplement-filters');
+const { pageSettings, sliceable, whole, slicePage, noteUnsliced, isUnsliced } = require('../library/expansion-pages');
+const { ScopeLog } = require('../library/scope-log');
 
 // Expansion limits, when the configuration doesn't set them (modules.tx.externalLimit and
 // internalLimit; see TXModule.expansionLimits): the most codes an $expand returns, and the most
@@ -43,31 +45,14 @@ const TotalStatus = {
   Off: 'off'
 };
 
+// include filters that select by concept, and the codes they name: cs-api.js, the default of
+// CodeSystemProvider.filterConceptCodes (re-exported here, where they were)
+const { filterConceptCodes, UNKNOWN_CONCEPT_FILTER_PROPS, UNKNOWN_CONCEPT_FILTER_OPS } = require('../cs/cs-api');
+
 /**
  * Wraps an already-expanded ValueSet for fast code lookups
  * Used when importing ValueSets during expansion
  */
-// include filters that select by concept: one that names a code the code system doesn't have is
-// reported (see ValueSetExpander.#filterNamesUnknownCode)
-const UNKNOWN_CONCEPT_FILTER_PROPS = new Set(['concept', 'code']);
-const UNKNOWN_CONCEPT_FILTER_OPS = new Set(['=', 'is-a', 'descendent-of', 'child-of', 'descendent-leaf', 'generalizes', 'in']);
-
-/**
- * The codes an include filter that selects by concept names: its value, or for `in`, each code
- * of its comma separated list. [] for any other filter
- * @param {Object} fc - the filter (property, op, value)
- * @returns {string[]}
- */
-function filterConceptCodes(fc) {
-  if (!fc || !fc.value || !UNKNOWN_CONCEPT_FILTER_PROPS.has(fc.property) || !UNKNOWN_CONCEPT_FILTER_OPS.has(fc.op)) {
-    return [];
-  }
-  if (fc.op === 'in') {
-    return String(fc.value).split(',').map(c => c.trim()).filter(c => c.length > 0);
-  }
-  return [fc.value];
-}
-
 class ImportedValueSet {
   /**
    * @param {Object} valueSet - Expanded ValueSet resource
@@ -238,11 +223,14 @@ class ValueSetExpander {
   worker;
   params;
   doingVersion = true;
+  /** the code system versions of the value set being imported (importValueSet) */
+  importVersions = null;
   excludedSystems = new Set();
   excludedProviders = []; // {system, cs} - see checkForExclusionVersionSpecialCase
   excluded = new Set();
   hasExclusions = false;
   requiredSupplements = new Set();
+  inheritedSupplements = new Set();
   usedSupplements = new Set();
   reportedSupplements = new Set();
   internalLimit = INTERNAL_DEFAULT_LIMIT;
@@ -298,15 +286,28 @@ class ValueSetExpander {
   }
 
   listDisplaysFromIncludeConcept(displays, concept, vs) {
+    const hasSame = (langCode, use, value) => displays.designations.some(d =>
+      (d.language ? d.language.code : '') === (langCode || '') &&
+      (d.use ? d.use.system : '') === (use ? use.system : '') &&
+      (d.use ? d.use.code : '') === (use ? use.code : '') &&
+      d.value === value
+    );
     if (concept.display) {
       if (!VersionUtilities.isR4Plus(this.worker.provider.getFhirVersion())) {
         displays.clear();
       }
       let lang = vs.language ? this.worker.languages.parse(vs.language) : null;
-      displays.addDesignation(true, "active", lang, null, concept.display);
+      const langCode = lang ? lang.code : '';
+      if (!hasSame(langCode, DesignationUse.DISPLAY, concept.display)) {
+        // the value set's own display for the code: the display in the expansion (see includeCode)
+        displays.addDesignation(true, "active", lang, null, concept.display).valueSetDisplay = true;
       }
+    }
     for (const cd of concept.designation || []) {
-      displays.addDesignationFromConcept(cd);
+      const val = cd && cd.value ? cd.value.trim() : '';
+      if (!val || !hasSame(cd.language || '', cd.use || null, val)) {
+        displays.addDesignationFromConcept(cd);
+      }
     }
   }
   canonical(system, version) {
@@ -365,6 +366,18 @@ class ValueSetExpander {
 
   opName() {
     return 'expansion';
+  }
+
+  /**
+   * Whether the value set's display for a code is in the same language as the display chosen from
+   * the code system, so that it takes that display's place. A display with no language is in the
+   * code system's language
+   */
+  #sameDisplayLanguage(vsDisplay, csDisplay, cs) {
+    const def = cs ? cs.defLang() : null;
+    const a = vsDisplay.language ? vsDisplay.language.code : def;
+    const b = csDisplay.language ? csDisplay.language.code : def;
+    return (a || '') === (b || '');
   }
 
   redundantDisplay(n, lang, use, value) {
@@ -536,14 +549,35 @@ class ValueSetExpander {
     }
 
     // display and designations
-    const pref = displays.preferredDesignation(this.params.workingLanguages(), this.reportedSupplements);
+    let pref = displays.preferredDesignation(this.params.workingLanguages(), this.reportedSupplements);
+    // A display the value set gives for the code is the display in the expansion, in place of the
+    // code system's display in the same language. The code system's display is the correct display
+    // for a Coding made from the expansion, so it is always returned too, as a designation
+    // (use: fully specified name, as in the spec's example) - unless the code system's displays are
+    // only advisory (UCUM), when it isn't the correct display, and isn't returned
+    let csDisplay = null;
+    const vsDisplay = displays.designations.find(d => d.valueSetDisplay);
+    if (vsDisplay && pref && pref !== vsDisplay && this.#sameDisplayLanguage(vsDisplay, pref, cs)) {
+      csDisplay = pref;
+      pref = vsDisplay;
+    }
     if (pref && pref.value) {
       n.display = pref.value;
+    }
+    if (csDisplay && cs && cs.displaysAreOnlyAdvisory()) {
+      csDisplay = null; // only another designation, returned with includeDesignations like the rest
+    }
+    if (csDisplay && csDisplay.value && csDisplay.value !== n.display) {
+      const d = { use: { ...DesignationUse.ACCEPTABLE }, value: csDisplay.value };
+      if (csDisplay.language) {
+        d.language = csDisplay.language.code;
+      }
+      n.designation = [d];
     }
 
     if (this.params.includeDesignations) {
       for (const t of displays.designations) {
-        if (t !== pref && this.useDesignation(t) && t.value != null && !this.redundantDisplay(n, t.language, t.use, t.value)) {
+        if (t !== pref && t !== csDisplay && this.useDesignation(t) && t.value != null && !this.redundantDisplay(n, t.language, t.use, t.value)) {
           if (!n.designation) {
             n.designation = [];
           }
@@ -667,20 +701,21 @@ class ValueSetExpander {
   }
 
   /**
-   * An include filter that selects by concept (is-a, descendent-of, child-of, descendent-leaf,
-   * generalizes, =, and in - any code of its list) names a code that isn't in its code system:
-   * like a listed code that isn't
+   * An include filter names a code that isn't in its code system (cs.filterConceptCodes: a filter
+   * that selects by concept - is-a, is-not-a, descendent-of, child-of, descendent-leaf,
+   * generalizes, =, and in, any code of its list - and whatever else the provider says names
+   * codes): like a listed code that isn't
    * (see #unknownListedCode), the value set can't be expanded (errorsForInvalidCodes), or the
    * include contributes no codes, and the expansion says so. Checked here, before the provider is
    * asked, so every code system behaves the same way (left to themselves, some return nothing,
-   * some fail). is-not-a, not-in and regex are not checked
+   * some fail). not-in and regex are not checked
    * @returns {Promise<boolean>} true if a filter names an unknown code (the include is skipped)
    */
   async #filterNamesUnknownCode(cs, filters) {
     let unknown = false;
     for (const fc of filters) {
       let missing = false;
-      for (const code of filterConceptCodes(fc)) {
+      for (const code of (fc && fc.value ? cs.filterConceptCodes(fc.property, fc.op, fc.value) : [])) {
         let loc = null;
         try {
           loc = await cs.locate(code);
@@ -777,6 +812,46 @@ class ValueSetExpander {
    * reported once - an import used twice, or two imports with the same problem, or one this
    * expansion has found itself (e.g. a request supplement's), is not reported again
    */
+  /**
+   * valueset-unclosed (0..1) and its reason, once each on the expansion, whatever number of
+   * includes (fragments, grammars, imports, a stored expansion) marked it: the first unclosed,
+   * and one reason with the different reasons in it
+   * @param {Object} exp - the expansion
+   */
+  #singleUnclosed(exp) {
+    if (!Array.isArray(exp.extension)) {
+      return;
+    }
+    const UNCLOSED = 'http://hl7.org/fhir/StructureDefinition/valueset-unclosed';
+    const REASON = 'http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason';
+    const reasons = [];
+    let unclosed = null;
+    let reason = null;
+    const kept = [];
+    for (const ext of exp.extension) {
+      if (ext.url === UNCLOSED) {
+        if (!unclosed) {
+          unclosed = ext;
+          kept.push(ext);
+        }
+      } else if (ext.url === REASON) {
+        if (ext.valueString && !reasons.includes(ext.valueString)) {
+          reasons.push(ext.valueString);
+        }
+        if (!reason) {
+          reason = { ...ext };
+          kept.push(reason);
+        }
+      } else {
+        kept.push(ext);
+      }
+    }
+    if (reason && reasons.length > 0) {
+      reason.valueString = reasons.join('; ');
+    }
+    exp.extension = kept;
+  }
+
   #addImportedIssues(vs, exp) {
     if (!this.importedIssues) {
       return;
@@ -990,14 +1065,21 @@ class ValueSetExpander {
     worker.errorsForInvalidCodes = this.worker.errorsForInvalidCodes;
     // we're going to let this one do more expansion for technical reasons
     let paramsInner = this.params.clone();
+    paramsInner.supplements = new Set();
     paramsInner.limit = this.internalLimit;
     let expander = new ValueSetExpander(worker, paramsInner);
+    for (const s of this.#allSupplements()) {
+      expander.inheritedSupplements.add(s);
+    }
     expander.internalLimit = this.internalLimit;
     expander.externalLimit = this.internalLimit; // it's deliberate that this is the internal limit
     expander.deferDetails = deferDetails;
     let result = await expander.expand(vs, filter, false);
     if (result == null) {
       throw new Issue('error', 'not-found', null, 'VS_EXP_IMPORT_UNK', this.worker.i18n.translate('VS_EXP_IMPORT_UNK', this.params.httpLanguages, [uri]), 'unknown');
+    }
+    for (const s of expander.usedSupplements) {
+      this.usedSupplements.add(s);
     }
     if (Extensions.has(result.expansion, 'http://hl7.org/fhir/params/questionnaire-extensions#closed')) {
       notClosed.value = true;
@@ -1020,9 +1102,24 @@ class ValueSetExpander {
     // the expansions whose property declarations the codes returned use: the import's, and, for
     // codes whose details were read only now (see #buildDeferred), the ones that added them
     const sources = new Set([vs.expansion]);
-    for (const c of vs.expansion.contains || []) {
-      await this.worker.checkAndYield('importValueSet');
-      count += await this.importValueSetItem(null, c, imports, offset, imported, sources);
+    // the versions of the code systems the import used: when this expansion has more than one
+    // version of a code system (doingVersion), its codes carry versions, the imported ones too
+    // (triage B15)
+    const prior = this.importVersions;
+    this.importVersions = new Map();
+    for (const p of vs.expansion.parameter || []) {
+      const v = p.name === 'used-codesystem' ? getValuePrimitive(p) : null;
+      if (v && v.includes('|')) {
+        this.importVersions.set(v.substring(0, v.indexOf('|')), v.substring(v.indexOf('|') + 1));
+      }
+    }
+    try {
+      for (const c of vs.expansion.contains || []) {
+        await this.worker.checkAndYield('importValueSet');
+        count += await this.importValueSetItem(null, c, imports, offset, imported, sources);
+      }
+    } finally {
+      this.importVersions = prior;
     }
     for (const source of sources) {
       this.importPropertyDefinitions(expansion, source.property, imported);
@@ -1033,6 +1130,12 @@ class ValueSetExpander {
   async importValueSetItem(p, c, imports, offset, imported, sources) {
     let count = 0;
     await this.worker.checkAndYield('importValueSetItem');
+    const orig = c;
+    if (this.doingVersion && !c.version && this.importVersions && this.importVersions.has(c.system)) {
+      // a copy: the import's expansion isn't changed (its own contains are walked below)
+      c = { ...c, version: this.importVersions.get(c.system) };
+      delete c.contains;
+    }
     const s = this.keyC(c);
     if (this.paging && (this.walked < this.offset || this.pageFilled()) && this.passesImports(imports, c.system, c.code, offset)
         && !(await this.isExcluded(c.system, c.version, c.code))) {
@@ -1059,7 +1162,7 @@ class ValueSetExpander {
       }
       this.map.set(s, c);
     }
-    for (const cc of c.contains || []) {
+    for (const cc of orig.contains || []) {
       await this.worker.checkAndYield('importValueSetItem');
       count += await this.importValueSetItem(c, cc, imports, offset, imported, sources);
     }
@@ -1085,6 +1188,13 @@ class ValueSetExpander {
     walk(vs.expansion.contains);
   }
 
+  #allSupplements() {
+    if (this.inheritedSupplements.size === 0) {
+      return this.requiredSupplements;
+    }
+    return new Set([...this.requiredSupplements, ...this.inheritedSupplements]);
+  }
+
   async checkSource(cset, exp, filter, srcURL, ts, vsInfo , source, path = 'ValueSet.compose.include') {
     await this.worker.checkAndYield('checkSource');
     Extensions.checkNoModifiers(cset, 'ValueSetExpander.checkSource', path, source && source.vurl ? source.vurl : srcURL);
@@ -1107,7 +1217,7 @@ class ValueSetExpander {
 
     if (cset.system) {
       const cs = await this.worker.findCodeSystem(cset.system, cset.version, this.params, ['complete', 'fragment'],
-        false, true, true, null, this.requiredSupplements);
+        false, true, true, null, this.#allSupplements());
       this.worker.seeSourceProvider(cs, cset.system);
       if (cs == null) {
         // nothing
@@ -1128,9 +1238,9 @@ class ValueSetExpander {
             Extensions.addBoolean(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed", true);
             Extensions.addString(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason","This extension is based on a fragment of the code system " + cset.system);
           } else {
-            this.addParamUri(exp, cs.contentMode(), cs.system() + cs.system()+ (cs.version() ?  '|' + cs.version(): ""));
+            this.addParamUri(exp, 'used-codesystem', cs.system() + (cs.version() ? '|' + cs.version() : ''));
             Extensions.addBoolean(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed", true);
-            Extensions.addString(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason","This extension is based on a fragment of the code system " + cset.system);
+            Extensions.addString(exp, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason", "This extension is based on the " + cs.contentMode() + " content of the code system " + cset.system);
           }
         }
 
@@ -1191,7 +1301,7 @@ class ValueSetExpander {
       return false;
     }
     const cs = await this.worker.findCodeSystem(vsInfo.system, vsInfo.version, this.params, ['complete', 'fragment'],
-      false, false, true, null, this.requiredSupplements);
+      false, false, true, null, this.#allSupplements());
     if (cs == null || cs.contentMode() !== 'complete') {
       return false;
     }
@@ -1231,7 +1341,7 @@ class ValueSetExpander {
     }
 
     for (const cset of [...includes, ...excludes]) {
-      this.worker.checkSupplements(cs, cset, this.requiredSupplements, this.usedSupplements);
+      this.worker.checkSupplements(cs, cset, this.#allSupplements(), this.usedSupplements);
     }
     this.checkProviderCanonicalStatus(expansion, cs, this.valueSet);
     this.addParamUri(expansion, 'used-codesystem', this.canonical(cs.system(), cs.version()));
@@ -1252,7 +1362,14 @@ class ValueSetExpander {
     vsInfo.csDoOffset = true;
     this.paging = false;
     this.providerPaged = true;
-    this.canBeHierarchy = false;
+    // rows nest under their parent as on the usual path (includeCodes, excludeCodes): a code system
+    // with parents, each include and exclude with at most one filter (a whole-system include is
+    // walked there, not nested by parent: flat here)
+    const nests = cs.hasParents() && [...includes, ...excludes].every(cset => !cset.valueSet && (cset.filter || []).length === 1);
+    if (!nests) {
+      this.canBeHierarchy = false;
+    }
+    const parentOf = async (c) => (this.canBeHierarchy && !this.noDetails ? this.map.get(this.keyS(cs.system(), cs.version(), await cs.parent(c))) || null : null);
     const cds = new Designations(this.worker.i18n.languageDefinitions);
     for (const set of selection.sets || []) {
       while (await cs.filterMore(null, set)) {
@@ -1263,11 +1380,11 @@ class ValueSetExpander {
           await this.includeCode(cs, null, cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
             null, null, cds, null, null, expansion, null, null, null, null, null, excludeInactive, vsSrc.url);
         } else if (this.#defers(cs, await cs.code(c))) {
-          await this.includeCode(cs, null, cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
+          await this.includeCode(cs, await parentOf(c), cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
             null, null, cds, null, null, expansion, null, null, null, null, null, excludeInactive, vsSrc.url, () => this.#readDetails(cs, c));
         } else {
           await this.listDisplaysFromProvider(cds, cs, c);
-          await this.includeCode(cs, null, cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
+          await this.includeCode(cs, await parentOf(c), cs.system(), cs.version(), await cs.code(c), await cs.isAbstract(c), await cs.isInactive(c),
             await cs.isDeprecated(c), await cs.getStatus(c), cds, await cs.definition(c), await cs.itemWeight(c),
             expansion, null, await cs.extensions(c), null, await this.#conceptProperties(cs, c), null, excludeInactive, vsSrc.url);
         }
@@ -1344,15 +1461,20 @@ class ValueSetExpander {
       const filters = [];
       const prep = null;
       const cs = await this.worker.findCodeSystem(cset.system, cset.version, this.params, ['complete', 'fragment'],
-        false, false, true, null, this.requiredSupplements);
+        false, false, true, null, this.#allSupplements());
 
       if (cs == null) {
         // nothing
       } else {
-        this.worker.checkSupplements(cs, cset, this.requiredSupplements, this.usedSupplements);
+        this.worker.checkSupplements(cs, cset, this.#allSupplements(), this.usedSupplements);
         this.checkProviderCanonicalStatus(expansion, cs, this.valueSet);
         const sv = this.canonical(await cs.system(), await cs.version());
         this.addParamUri(expansion, 'used-codesystem', sv);
+        if (!this.noDetails && typeof cs.listSupplements === 'function') {
+          for (const supp of cs.listSupplements(false)) {
+            this.reportedSupplements.add(supp);
+          }
+        }
 
         for (const u of cset.valueSet || []) {
           await this.worker.checkAndYield('processCodes#2');
@@ -1376,6 +1498,8 @@ class ValueSetExpander {
             Extensions.addBoolean(expansion, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed", true);
             Extensions.addString(expansion, "http://hl7.org/fhir/StructureDefinition/valueset-unclosed-reason", "The code System '" + cs.system() + "' has a grammar and so has infinite members. This extension is based on " + cs.specialEnumeration());
             await this.importValueSet(base, expansion, valueSets, 0);
+            // infinite members: there's no total, whatever the other includes add (#488)
+            this.noTotal();
             notClosed.value = true;
           } else if (!cs.canBeExpanded()) {
             throw new Issue("error", "not-supported", null, 'CODESYSTEM_NOT_ENUMERABLE', this.worker.i18n.translate('CODESYSTEM_NOT_ENUMERABLE', this.params.httpLanguages, [cs.system()]), null, 422).withDiagnostics(this.worker.opContext.diagnostics());
@@ -1412,10 +1536,11 @@ class ValueSetExpander {
               // expensive and pointless when no codes are being materialised. Only when it is
               // the value set's only include (another could include the same codes again), and
               // nothing but inactive codes is left out (activeOnly: the provider counts those) (A9)
-              // (null: the provider can't count without the inactive codes, so walk them)
+              // (null: the provider can't count without the inactive codes, so walk them; negative:
+              // it doesn't know how many codes it has (#487), so walk them too)
               counted = await cs.countAllCodes(excludeInactive || this.params.activeOnly);
             }
-            if (counted != null) {
+            if (counted != null && counted >= 0) {
               this.addToTotal(counted);
             } else {
               const iter = await cs.iterator(null);
@@ -1451,7 +1576,7 @@ class ValueSetExpander {
                 // cap limits which codes can be on a page, not how many the value set has, so the
                 // total is all of them, as for count=0 (and the walk stopped at the cap)
                 const all = await cs.countAllCodes(excludeInactive);
-                this.addToTotal(all != null ? all : tcount);
+                this.addToTotal(all != null && all >= 0 ? all : tcount);
               } else {
                 this.addToTotal(tcount);
               }
@@ -1843,15 +1968,20 @@ class ValueSetExpander {
       const filters = [];
       const prep = null;
       const cs = await this.worker.findCodeSystem(cset.system, cset.version, this.params, ['complete', 'fragment'], false,
-        true, true, null, this.requiredSupplements);
+        true, true, null, this.#allSupplements());
 
       if (cs == null) {
         // nothing?
       } else {
-        this.worker.checkSupplements(cs, cset, this.requiredSupplements, this.usedSupplements);
+        this.worker.checkSupplements(cs, cset, this.#allSupplements(), this.usedSupplements);
         this.checkResourceCanonicalStatus(expansion, cs, this.valueSet);
         const sv = this.canonical(await cs.system(), await cs.version());
         this.addParamUri(expansion, 'used-codesystem', sv);
+        if (!this.noDetails && typeof cs.listSupplements === 'function') {
+          for (const supp of cs.listSupplements(false)) {
+            this.reportedSupplements.add(supp);
+          }
+        }
 
         for (const u of cset.valueSet || []) {
           await this.worker.checkAndYield('processCodes#3');
@@ -2058,6 +2188,10 @@ class ValueSetExpander {
     const iter = await cs.iterator(context);
     if (iter) {
       let c = await cs.nextContext(iter);
+      if (c && !cs.hasParents()) {
+        // a code system without parents for an expansion (as the filter path above): the rows are flat
+        this.canBeHierarchy = false;
+      }
       while (c) {
         await this.worker.checkAndYield('processCodeAndDescendants#3');
         result += await this.includeCodeAndDescendants(cs, c, expansion, imports, n, excludeInactive, srcUrl, visited);
@@ -2230,7 +2364,7 @@ class ValueSetExpander {
     // the supplements it was made with are used: a required one is (storedExpansionIssue checked
     // it was), though no code system is read here
     const madeWith = (stored.parameter || []).filter(p => p.name === 'used-supplement').map(p => String(getValuePrimitive(p)));
-    for (const s of this.requiredSupplements) {
+    for (const s of this.#allSupplements()) {
       if (madeWith.some(u => u === s || u.split('|')[0] === s.split('|')[0])) {
         this.usedSupplements.add(s);
       }
@@ -2343,7 +2477,7 @@ class ValueSetExpander {
   }
 
   async expand(source, filter, noCacheThisOne) {
-    Extensions.checkNoImplicitRules(source,'ValueSetExpander.Expand', 'ValueSet', source.vurl);
+    Extensions.checkNoImplicitRules(source, 'VALUESET_IMPLICIT_RULES_UNKNOWN', 'value set', source.vurl);
     // the whole value set: there's nowhere in it a modifier extension doesn't matter
     Extensions.checkNoModifiersAnywhere(source, 'VALUESET_MODIFIER_EXTENSION_UNKNOWN', 'value set', source.vurl);
     // circular reference detection: this value set is in the chain being processed until
@@ -2550,6 +2684,7 @@ class ValueSetExpander {
 
     this.worker.opContext.log('finish up');
 
+    this.#singleUnclosed(exp);
     let list;
     if (notClosed.value) {
       if (!Extensions.has(exp, 'http://hl7.org/fhir/StructureDefinition/valueset-unclosed')) {
@@ -2859,7 +2994,10 @@ class ValueSetExpander {
       pd.uri = url;
     }
     if (url && pd.uri != url) {
-      throw new Error('URL mismatch on expansion: ' + pd.uri + ' vs ' + url + ' for code ' + code);
+      // content on the server that can't be put together (a code system and a supplement, say,
+      // that give the property different URIs), not a problem with the request
+      throw new Issue('error', 'invalid', null, 'VS_EXP_PROPERTY_URI_MISMATCH',
+        this.worker.i18n.translate('VS_EXP_PROPERTY_URI_MISMATCH', this.params.HTTPLanguages, [code, pd.uri, url]), 'invalid-data').handleAsOO(422);
     }
     return pd.code;
   }
@@ -3527,35 +3665,99 @@ class ExpandWorker extends TerminologyWorker {
     }
 
     const expansionCache = this.opContext.expansionCache;
-    // Compute cache key (only if caching is available and not debugging)
-    let cacheKey = null;
-    if (expansionCache && (CACHE_WHEN_DEBUGGING || !this.opContext.debugging)) {
-      // (the response limit is in the key: a request with a lower x-too-costly-threshold mustn't
-      // be answered with an expansion made under a higher one)
-      cacheKey = expansionCache.computeKey(valueSet, params, this.additionalResources, this.externalLimit);
-
-      // Check for cached expansion
-      const cached = expansionCache.get(cacheKey);
-      if (cached) {
-        this.log.debug('Using cached expansion');
-        return cached;
-      }
+    if (!expansionCache || (!CACHE_WHEN_DEBUGGING && this.opContext.debugging)) {
+      return await this.performExpansion(valueSet, params, logExtraOutput);
+    }
+    // Kept by what the expansion used of the request's resources (tx-resource, or its client
+    // cache: getScoped). The response limit is in the key: a request with a lower
+    // x-too-costly-threshold mustn't be answered with an expansion made under a higher one
+    const baseKey = expansionCache.computeKey(valueSet, params, [], this.externalLimit);
+    const resources = this.additionalResources || [];
+    const cached = expansionCache.getScoped(baseKey, resources);
+    if (cached) {
+      this.log.debug('Using cached expansion');
+      return cached;
+    }
+    const page = await this.pageOfRows(expansionCache, valueSet, params, logExtraOutput);
+    if (page) {
+      return page;
     }
 
-    // Perform the actual expansion
-    const startTime = performance.now();
-    const result = await this.performExpansion(valueSet, params, logExtraOutput);
-    const durationMs = performance.now() - startTime;
-
-    // Cache if it took long enough (and not debugging)
-    if (cacheKey && expansionCache && (CACHE_WHEN_DEBUGGING || !this.opContext.debugging)) {
-      const wasCached = expansionCache.set(cacheKey, result, durationMs);
-      if (wasCached) {
-        this.log.debug(`Cached expansion (took ${Math.round(durationMs)}ms)`);
-      }
+    const { result, dependencies, durationMs } = await this.expandLogged(valueSet, params, logExtraOutput);
+    if (expansionCache.setScoped(baseKey, dependencies, result, durationMs)) {
+      this.log.debug(`Cached expansion (took ${Math.round(durationMs)}ms)`);
     }
-
     return result;
+  }
+
+  /**
+   * performExpansion, logging what it looks for in the request's resources (tx/library/scope-log.js):
+   * the workers it makes (for imported value sets) are handed the same view, so what they look
+   * for is logged too
+   * @returns {Promise<{result: Object, dependencies: Object[], durationMs: number}>}
+   */
+  async expandLogged(valueSet, params, logExtraOutput) {
+    const raw = this.additionalResources;
+    const log = new ScopeLog(raw);
+    this.additionalResources = log.view;
+    const startTime = performance.now();
+    try {
+      const result = await this.performExpansion(valueSet, params, logExtraOutput);
+      return { result, dependencies: log.dependencies(), durationMs: performance.now() - startTime };
+    } finally {
+      this.additionalResources = raw;
+    }
+  }
+
+  /**
+   * A page past the first (offset > 0, count > 0): a slice of the whole expansion, from the
+   * expansion cache, or expanded now (and kept, if that took long enough) when it has fewer than
+   * PAGE_ROWS rows. Null when it is bigger, or can't be sliced (a hierarchy, something said about
+   * it), or expanding it failed: the page is then expanded on its own, as before
+   * (tx/library/expansion-pages.js)
+   */
+  async pageOfRows(expansionCache, valueSet, params, logExtraOutput) {
+    const offset = params ? params.offset : -1;
+    const count = params ? params.count : -1;
+    const rows = this.externalLimit > 0 ? Math.min(pageSettings.rows, this.externalLimit) : pageSettings.rows;
+    if (!pageSettings.enabled || !(offset > 0 && count > 0) || offset + count > rows) {
+      return null;
+    }
+    const key = expansionCache.computeKey(valueSet, params, [], this.externalLimit, true);
+    let first = expansionCache.getScoped(key, this.additionalResources || []);
+    if (!first && isUnsliced(key)) {
+      return null;
+    }
+    if (!first) {
+      let dependencies = null;
+      let durationMs = 0;
+      try {
+        params.offset = 0;
+        params.count = rows;
+        ({ result: first, dependencies, durationMs } = await this.expandLogged(valueSet, params, logExtraOutput));
+      } catch (e) {
+        if (e && e.abandoned) {
+          throw e;
+        }
+        // (too costly as a whole, say): the page on its own, as before
+        first = null;
+      } finally {
+        params.offset = offset;
+        params.count = count;
+      }
+      if (!first || !sliceable(first) || !whole(first, rows)) {
+        noteUnsliced(key);
+        return null;
+      }
+      expansionCache.setScoped(key, dependencies, first, durationMs);
+    }
+    if (offset >= (first.expansion.contains || []).length) {
+      // past the end: an empty page says nothing about the codes it doesn't have (the properties
+      // they use), so it is expanded on its own, as before
+      return null;
+    }
+    this.log.debug(`Page ${offset}+${count} from the whole expansion`);
+    return slicePage(first, offset, count);
   }
 
   /**

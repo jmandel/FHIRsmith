@@ -70,9 +70,11 @@ Add the `tx` section to your `config.json`:
 | `cacheResendMaxConcepts`        | integer | No       | Concepts a resource a client side cache holds may have for the client to send it again for that cache, as a `tx-resource` (the same type, url and version). Default: 20000. A request that sends again one with more is refused, 422 too-costly (message id `CACHE_RESOURCE_RESENT`), and the cache is kept: a client that keeps track of what it has sent (fhir-core does) has no need to, and one that doesn't was sending the same 12-40 MB with request after request. Only `tx-resource` is checked, unless `cacheResendPrimary` is set. 0 = no limit |
 | `cacheResendPrimary`            | boolean | No       | Whether `cacheResendMaxConcepts` applies to the operation's own `valueSet` or `codeSystem` too (the cache keeps those, as well as the `tx-resource`s). Default: false: fhir-core before 7.0.9 sends the value set of an `$expand` again every time; from 7.0.9 it sends it by url once the cache has it, as it always has for `$validate-code` |
 | `uncachedMaxBodyMB`             | number  | No       | The biggest body (in MB) a POST or PUT with no client side cache may send: one without an `X-Cache-Id` header (fhir-core has sent it since 6.9.11; older versions, which name their cache in the body, count as having none). Default: 10. A bigger one is refused, 413 too-costly (message id `UPLOAD_NEEDS_CACHE`), by its `Content-Length` before any of it is read (one sent without a length is measured once read, before it is parsed). `$cache-control`, which starts a cache, isn't limited. A client with a cache sends each resource once; one without was sending the same 12 MB value set every two seconds. 0 = no limit |
+| `specialCodeSystems`           | array   | No       | Urls of the code systems, besides those the server has providers of its own for, that a client may send only with the `upload-special-code-systems` role: any version of one is refused (a version after `\|` is ignored). Usually the big code systems the server loads from a package such as `fhir.tx.support`. Default: none. See *Code systems the server supports itself*, below |
 | `usageTrackerMaxCodes`          | integer | No       | Distinct codes the usage tracker (`usage-count` expansion property) keeps, when it is on (it is off for now: nothing uses the counts yet, and `usage-count` is 0). Default: 1000000, 2x the about 500,000 codes the value sets of a full library list. Codes beyond it aren't counted (no error); codes already tracked still are. 0 = no limit |
 | `usageTrackerMaxCodeLength`     | integer | No       | Longest code, in characters, the usage tracker keeps. Default: 100, 2.5x the longest code those value sets list (40). Longer codes aren't counted (no error). 0 = no limit |
 | `filterMemoMaxConcepts`         | integer | No       | Concepts the filter results remembered on package value sets may hold between them (one result for each filter, for each code system version, and language for a SNOMED CT display regex, it was resolved against: the ECL, or the concepts a full scan found). The least recently used are dropped to stay under it; one bigger than it isn't kept. About 8 bytes a concept. Default: 10000000 (about 80 MB). 0 = no limit. On the value sets a client cache holds, the results count as concepts the cache holds (`cacheMaxConcepts`, `cacheMaxTotalConcepts`), and go with it |
+| `eclCacheMaxConcepts`           | integer | No       | Concepts the SNOMED CT ECL results kept for the process may hold between them: what each ECL expression evaluated to, for each edition, so the next request with the same expression (for example a type-ahead client sending `fhir_vs=ecl/...` with a new text filter each time) doesn't evaluate it again. Only a plain list of concepts is kept (not `*`, a refset's members, or a text search). The least recently used are dropped to stay under it; one bigger than it isn't kept. About 8 bytes a concept, outside the JS heap. Default: 2000000 (about 16 MB). 0 = no limit |
 | `languageTagCacheSize`          | integer | No       | Parsed language tags kept (least recently used dropped). Default: 1000; an 8 KB private use tag takes about 46 KB parsed, so at most about 46 MB. Clients see nothing but a re-parse. 0 = no limit (unique tags in requests then grow the heap forever) |
 | `expansionCacheSize`            | integer | No       | Maximum number of expanded ValueSets to cache. Default: 1000                                            |
 | `expansionCacheMemoryThreshold` | integer | No       | Heap memory usage in MB that triggers evicting oldest half of expansion cache. 0 = disabled. Default: 0 |
@@ -83,11 +85,13 @@ Add the `tx` section to your `config.json`:
 | `loincConnections`              | integer | No       | How many connections to the LOINC database the requests share. A connection runs one query at a time, so there are several; a connection is given one query at a time, and the others wait for the first that is free. 0: each request opens a connection of its own and closes it at the end, as it used to (if the shared ones can't be opened, that is what happens too). In a cluster, each process has its own. Default: 4 |
 | `librarySource`                 | string  | Yes      | Path to the YAML file that defines the terminology sources to load                                      |
 | `publishLibrarySource`          | boolean | No       | Publish that YAML file at `/{path}/library`. Default: false                                             |
+| `packageServers`                | array   | No       | The package servers (npm-style FHIR package registries) the `npm:` sources and the endpoints' FHIR core packages are fetched from, tried in order. Default: `["https://packages2.fhir.org/packages"]`. A package already in the terminology cache isn't fetched again, but for a package loaded without a version (the core packages, and an `npm:` source that doesn't give one) the servers are asked for the latest one, and if none answers the newest in the cache is used. See [AIRGAPPED.md](../AIRGAPPED.md) |
+| `packageServerTimeout`          | number  | No       | How long, in seconds, asking a package server for a package's versions may go without an answer (connecting included) before that server is given up on. Default: no limit. Set it on a network that silently drops connections to the outside (see [AIRGAPPED.md](../AIRGAPPED.md)) |
 | `pruneTerminologyCache`        | boolean | No       | Once the library and every endpoint's core packages have loaded, delete what in `terminology-cache` wasn't used: the `.db` and `.cache` files (the downloaded databases and SNOMED CT caches of sources no longer in the library, and the fallback of an `a\|b` source whose first file is there), with their SQLite side files; and the package folders (`id#version`: packages no longer in the library, older versions of ones that are, the core packages of FHIR versions no endpoint has, and what failed downloads left), with the value set and concept map caches in them. Other files and folders (`vsac`, `ocl`, `syndication`, `folder-source-*`) are left alone, and so is anything changed in the last day (it may be being copied in for a library that doesn't name it yet). In a cluster, only the master deletes. Default: false: everything run from the same data directory (a development server and the tests, say) shares `terminology-cache`, and what one doesn't use another may |
 | `internalLimit`                 | integer | No       | Most codes in the expansion of a value set that an `$expand` imports (`compose.include.valueSet`). Default: 100000. Over it, the `$expand` fails with 422 too-costly. Also the most the `x-too-costly-threshold` header can ask for. Other internal expansions (in `$validate-code`, for one) use 10000 and don't read the setting |
 | `externalLimit`                 | integer | No       | Most codes an `$expand` returns. Default: 10000 (or `internalLimit`, if that is less). Over it, an expansion asked for without `count` fails with 422 too-costly (`VALUESET_TOO_COSTLY`, "... has too many codes to produce (>10000)"); a `count` bigger than it is cut down to it. A request can change it with the `x-too-costly-threshold` header (see below): the tx-ecosystem tests that depend on a limit set it |
 | `walkLimit`                     | integer | No       | How far a paged `$expand` (`count` and `offset`) may walk to reach its page: the most `offset + count`. Default: 10 x `internalLimit` (1000000). Only the page is built - the codes before it are passed keeping just their keys - so a page can lie well past `externalLimit`, which still caps `count`. Over it, the `$expand` fails with 422 too-costly (`VALUESET_TOO_COSTLY_PAGE`, "... can't be paged to offset ... with count ...: the server walks at most 1000000 codes to reach a page"); a value set that ends before the offset is an empty page, not a refusal. The walk is also bounded by `operationTimeLimit`. Any page, the first too, builds only its own codes; the codes after it are counted by key for the total, which is reported only when the whole expansion is within `externalLimit`, as for an unpaged one. Not for a request with a text filter: there, `offset + count` must still be within `externalLimit` |
-| `errorsForInvalidCodes`         | boolean | No       | What `$expand` does with a code that an include lists (`compose.include.concept`) that isn't in its code system. `false` (the default): the code is left out of the expansion, and the expansion says so - an `expansion-issue` extension referring to a contained OperationOutcome with a warning (`VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE`) for each such code. `true`: the value set can't be expanded - 422, `VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE_ERROR`. The same goes for an include filter that selects by concept (`is-a`, `descendent-of`, `child-of`, `descendent-leaf`, `generalizes`, `=` on `concept` or `code`, and `in` when any code of its list isn't there) on a code that isn't there: the include adds no codes, with a warning (`VALUESET_EXPANSION_FILTER_UNKNOWN_CODE`), or the expansion fails (`..._ERROR`). A code missing from a fragment or example code system is only ever a warning. Applies to value sets an `$expand` imports too; the internal expansions of other operations (`$validate-code`) are not affected |
+| `errorsForInvalidCodes`         | boolean | No       | What `$expand` does with a code that an include lists (`compose.include.concept`) that isn't in its code system. `false` (the default): the code is left out of the expansion, and the expansion says so - an `expansion-issue` extension referring to a contained OperationOutcome with a warning (`VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE`) for each such code. `true`: the value set can't be expanded - 422, `VALUESET_EXPANSION_INCLUDE_UNKNOWN_CODE_ERROR`. The same goes for an include filter that selects by concept (`is-a`, `is-not-a`, `descendent-of`, `child-of`, `descendent-leaf`, `generalizes`, `=` on `concept` or `code`, and `in` when any code of its list isn't there), or that otherwise names a code (the provider's `filterConceptCodes`: for SNOMED CT, `moduleId =` and `<attribute> =`), on a code that isn't there: the include adds no codes, with a warning (`VALUESET_EXPANSION_FILTER_UNKNOWN_CODE`), or the expansion fails (`..._ERROR`). A code missing from a fragment or example code system is only ever a warning. Applies to value sets an `$expand` imports too; the internal expansions of other operations (`$validate-code`) are not affected |
 | `conceptMapValueSetMatching`    | boolean | No       | ConceptMap elements that name a value set rather than a code (`group.element.valueSet`; in a reverse `$translate`, `group.element.target.valueSet`). `true`: a code is checked against the value set, and the element applies when the code is in it. `false` (the default): such elements are not used to find a match - it is a membership check for every such element, on every translation. Applies to `$translate` and to the ConceptMap check on a CodeableConcept in `$validate-code`. The value sets a map translates to (`target.valueSet`, `unmapped.valueSet`, and in reverse `element.valueSet`) are always expanded. On in the test configurations |
 | `operationTimeLimit`            | integer | No       | Seconds of compute one operation may use (sub-operations share it). Default: 20. Time spent waiting - for the event loop, or in a queue before the operation starts - doesn't count. Over it, the operation fails with 422 too-costly ("Operation exceeded time limit of 20 seconds at ..."). The default sits under common client timeouts (okhttp gives up after 10-30 s): with a limit at or over the client's, the client hangs up first and never sees the OperationOutcome |
 | `slowRequestSeconds`            | number  | No       | A request that takes at least this long (seconds) gets a second log line, a warning, saying what it asked: the method and url, the `Accept-Language`, and the body's parameters (a Coding as `system\|version#code 'display'`, a resource as its type, url and size, and a value set its include and exclude filters, an ECL constraint say), up to 4000 characters - enough to repeat it. Default: 30. 0: no such line |
@@ -182,6 +186,55 @@ The `x-too-costly-threshold` request header sets the `externalLimit` for that re
 
 The largest request body the server accepts is a server setting, `server.maxBodyMB` (see the main README); a tx endpoint answers a bigger one with a 413 OperationOutcome (too-costly). A request with no client side cache may send less: `uncachedMaxBodyMB` (10 MB).
 
+### Code systems the server supports itself
+
+A client may not send, as a `tx-resource` (or as the operation's `codeSystem`, or into a client
+side cache), a code system this server supports itself:
+
+* one it has a provider of its own for - LOINC, SNOMED CT, UCUM, NDC, CPT, ICD-11, OMOP, and the
+  `internal:` ones (languages, countries, currencies...): any of `tx/cs/` but the ordinary
+  CodeSystem resources
+* one listed in the tx module's `specialCodeSystems` setting, whatever version the client sends
+
+unless it is logged in (a session, or an API token) as a user with the tx role
+`upload-special-code-systems`, which an administrator gives on `/auth/admin/users` (an
+administrator has it too). Anyone else is refused, 403 forbidden (message id
+`TX_SPECIAL_CODE_SYSTEM_SENT`): leave the code system out, and the server uses its own; if you
+believe you need to send it, ask the server's administrator, whose address
+(`server.administratorEmail`, which the tx module needs to run) the message gives. Clients were
+sending their own copies - all of LOINC (170,000 concepts) from a national package, the ISO
+11073 code system with every new cache - which then took the place of the server's, and cost
+seconds to read (tx.fhir.org, 2026-12).
+
+The IG Publisher sends a token for tx.fhir.org only when it is building an IG listed in the IG
+registry's `igs-with-special-codesystems.json`.
+
+Code systems loaded as CodeSystem resources (from the packages in the library, `fhir.tx.support`
+among them) aren't special unless they are listed in `specialCodeSystems`. Clients send other
+packages' copies of some of them, with other versions, and that's fine: US Core 3.1.1 has the CDC
+race and ethnicity code system (`urn:oid:2.16.840.1.113883.6.238`, which `fhir.tx.support` has as
+1.2 and 1.3) as version 3.1.1, and validating against an IG that depends on US Core 3.1.1 sends it.
+So list the ones it's worth refusing: the big ones, which cost seconds to read, and which
+`fhir.tx.support` provides so that clients needn't send them. tx.fhir.org lists the 7 biggest
+in `fhir.tx.support` (each 3.8 to 28 MB as JSON):
+
+```json
+"tx": {
+  "specialCodeSystems": [
+    "http://hl7.org/fhir/sid/icd-10-cm",
+    "urn:iso:std:iso:11073:10101",
+    "http://www.cms.gov/Medicare/Coding/ICD10",
+    "http://hl7.org/fhir/sid/icd-9-cm",
+    "http://hl7.org/fhir/sid/icd-10",
+    "https://terminology.dhp.uz/fhir/CodeSystem/loinc-supplement-uz",
+    "http://radlex.org"
+  ]
+}
+```
+
+(ICD-10-CM, ISO 11073 MDC, ICD-10-PCS, ICD-9-CM, ICD-10, the Uzbek LOINC supplement and RadLex.)
+`node server.js --check` reports a `specialCodeSystems` that isn't a list of urls.
+
 ### Endpoint Configuration
 
 Each endpoint in the `endpoints` array has:
@@ -203,6 +256,8 @@ These are constants in the code, not settings; they are listed so their effects 
 | Memory per code, for the default of `expansionCacheMaxCodes` | 1 KB | only the derived default (`operation-context.js`) |
 | Share of the heap, for the default of `expansionCacheMaxCodes` | 0.25 | a quarter of the V8 heap limit, per process |
 | Shortest expansion that is cached | 250 ms | expansions that took less are not kept in the expansion cache |
+| Expansions kept for one value set and its parameters | 8 | an expansion is kept by what it used of the request's resources (the code systems, value sets and supplements it looked for, and what it found), not by all of them; the same value set over different resources (a client's own version of a code system) is kept up to 8 times |
+| Rows a page is sliced from | 10,000 (or the response limit, if lower) | a page past the first (offset > 0) of an expansion with fewer rows expands the whole expansion once, and it and later pages are slices of it; a bigger one, or one that is a hierarchy or says something about itself, is expanded a page at a time, as before (`tx/library/expansion-pages.js`) |
 | Longest compute before yielding the event loop | 10 ms | how long one operation can hold up the others (`operation-context.js`, `YIELD_INTERVAL`) |
 | ECL nesting depth | 100 | bracketed expressions and refinements; deeper is a parse error |
 | ECL sub-expressions | 500 | focus concepts, refinement values, ... (a long `A OR B OR ...` reaches it first); more is a parse error |
@@ -336,7 +391,7 @@ from the IG). One store serves all the endpoints.
 |--------|-------|------|----------|
 | `npm:` / `url:` packages, and each endpoint's core package | the package | `https://npm.fhir.org/web/{id}-{version}.tgz` (a `url:` source: its url) | `FHIR_Package` |
 | `file:` / `folder:` | each resource that has a version | a copy in the store | `FHIR_CodeSystem` / `FHIR_ValueSet` / `FHIR_ConceptMap` |
-| `snomed`, `loinc`, `rxnorm`, `ndc`, `unii`, `omop`, `icd11`, `cpt` (fragment only) | the file | `base.url` + file name | `SNOMED_CACHE`, `LOINC_DB` ... in `http://healthintersections.com.au/syndication/fhirsmith/1.0.0` |
+| `snomed`, `loinc`, `ndc`, `unii`, `omop`, `icd11`, `cpt` (fragment only), and the sqlite-v2 files (`sqlite-v2`, `snomed-v2`, `loinc-v2`, `rxnorm-v2`, `ndc-v2`, `unii-v2`, `cpt-v2` (fragment only)) | the file | `base.url` + file name | `SNOMED_CACHE`, `LOINC_DB` ... (`TX_TERMINOLOGY_DB` for a sqlite-v2 file) in `http://healthintersections.com.au/syndication/fhirsmith/1.0.0` |
 
 Not syndicated: `internal:` sources (including VSAC), OCL, `#current`/build packages, resources
 without a version, the full CPT database, and binaries that are not published at `base.url`
@@ -573,16 +628,6 @@ before, for the whole filter text in the display, and the server says so once at
 up to date, while no server has it open, with `tx-import loinc upgrade-text-index -d <file>` (no new
 import needed).
 
-#### `rxnorm` - RxNorm
-
-Loads RxNorm drug terminology from a SQLite database file.
-
-```yaml
-- rxnorm:rxnorm_02032025-a.db
-```
-
-The file is built by importing RxNorm (see [documentation](importers/readme.md))
-
 #### `ndc` - NDC (National Drug Code)
 
 Loads NDC codes from a SQLite database file.
@@ -633,18 +678,26 @@ How the cache files are loaded is a deployment choice, so it is set in `config.j
 tx module's `snomed` block), not here - see [Loading SNOMED CT](#loading-snomed-ct).
 
 
-#### `snomed-v2`, `loinc-v2`, `rxnorm-v2` - SNOMED CT, LOINC and RxNorm from sqlite-v2 files
+#### `sqlite-v2`, `snomed-v2`, `loinc-v2`, `rxnorm-v2`, `ndc-v2`, `unii-v2`, `cpt-v2` - code systems from sqlite-v2 files
 
-Serve one release of SNOMED CT, LOINC or RxNorm from a sqlite-v2 terminology file instead of the
-`snomed`, `loinc` or `rxnorm` file of the same release; each line is chosen on its own, and `!`
-works as on the other types. The format, the importers that build the files (from the release, or
-from the `.cache` / `.db` a server already has) and the known differences from the built-in
-providers are in [sqlite-v2/README.md](sqlite-v2/README.md).
+Serve one release of a code system from a sqlite-v2 terminology file: `sqlite-v2:` takes a file
+of any code system (SNOMED CT, LOINC, RxNorm, UNII, NDC, OMOP, CPT, ICD-11: the file names its
+system); `snomed-v2:`, `loinc-v2:`, `rxnorm-v2:`, `ndc-v2:`, `unii-v2:` and `cpt-v2:` also check
+that the file holds that system, and serve it instead of the classic file of the same release.
+RxNorm is only served this way: there is no `rxnorm` type any more (its provider and importer were
+removed once `rxnorm-v2` was live). Each line is chosen on its own, and `!` works as on the other
+types. The format, the importers that build the files
+(from the release, or from the `.cache` / `.db` a server already has) and the known differences
+from the built-in providers are in [sqlite-v2/README.md](sqlite-v2/README.md).
 
 ```yaml
 - loinc-v2!:loinc-2.83.db
 - snomed-v2!:sct-intl-20260701.db
 - rxnorm-v2:rxnorm-03022026.db
+- ndc-v2:ndc-20261117.db
+- unii-v2:unii-2024-06-22.db
+- cpt-v2:cpt-2023-fragment.db
+- sqlite-v2:omop-20240716.db
 ```
 
 #### `cpt` - CPT (Current Procedural Terminology)
@@ -804,7 +857,7 @@ sources:
   
   # Clinical terminologies
   - loinc:loinc-2.81-b.db
-  - rxnorm:rxnorm_02032025-a.db
+  - rxnorm-v2:rxnorm-03022026.db
   - snomed!:sct_intl_20250201.cache
   - snomed:sct_us_20250901.cache
   
@@ -912,10 +965,11 @@ LOINC, RxNorm, ICD-11, code systems from packages, and the supplements in use
   code system or a supplement in use has text in, else the code system's own, compared at the primary
   language subtag.
 
-The code systems held in a database (LOINC, RxNorm, ICD-11) answer from a text index in it that holds
+The code systems held in a database (LOINC, ICD-11) answer from a text index in it that holds
 each name's words and stems, made by FHIRsmith, so SQLite only looks them up; the importers build it,
 and each has a way to build it in an existing database without importing again (see
-[the importers](importers/readme.md)).
+[the importers](importers/readme.md)). A sqlite-v2 file (RxNorm, and SNOMED CT or LOINC served that
+way) has its word index built by its importer.
 
 The code systems and supplements defined as resources that the server loads as it starts (from
 packages and folders) answer from the **text index store**, a SQLite database of the same kind in

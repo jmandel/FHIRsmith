@@ -205,7 +205,7 @@ class Provider {
     if (system.includes("|")) {
       const url = system.substring(0, system.indexOf("|"));
       const v = system.substring(system.indexOf("|")+1);
-      if (version == null || v === version) {
+      if (!version || v === version) {
         version = v;
       } else {
         throw new TerminologyError(`Version inconsistent in ${system}: ${v} vs ${version}`);
@@ -533,6 +533,22 @@ class Provider {
     return result;
   }
 
+  /**
+   * The versions of a code system the library has as a resource that can't be used for codes:
+   * its content is example or not-present (see listCodeSystemVersions)
+   * @param {string} url
+   * @returns {Map<string, string>} version -> content
+   */
+  unusableCodeSystemVersions(url) {
+    const result = new Map();
+    for (const cs of this.codeSystems.values()) {
+      if (cs.url == url && cs.version && ['example', 'not-present'].includes(cs.content)) {
+        result.set(cs.version, cs.content);
+      }
+    }
+    return result;
+  }
+
   async listCodeSystemVersions(url) {
     let result = new Set();
     for (let cs of this.codeSystems.values()) {
@@ -631,7 +647,7 @@ class Provider {
     if (system.includes("|")) {
       const url = system.substring(0, system.indexOf("|"));
       const v = system.substring(system.indexOf("|")+1);
-      if (version == null || v === version) {
+      if (!version || v === version) {
         version = v;
       } else {
         throw new TerminologyError(`Version inconsistent in ${system}: ${v} vs ${version}`);
@@ -708,7 +724,7 @@ class Provider {
     if (system.includes("|")) {
       const url = system.substring(0, system.indexOf("|"));
       const v = system.substring(system.indexOf("|")+1);
-      if (version == null || v === version) {
+      if (!version || v === version) {
         version = v;
       } else {
         throw new TerminologyError(`Version inconsistent in ${system}: ${v} vs ${version}`);
@@ -725,11 +741,11 @@ class Provider {
     }
     // A code from a factory's code system is checked with locate(), and one that is there gets
     // a link: the code system page for an iteratable one (US states), the factory's own
-    // codeLink() where it has one (RxNav, the SNOMED browser...), and $lookup on this server
-    // for the rest. A code that isn't there gets none - a link to a code that doesn't exist
-    // is worse than no link. Checking costs a locate() a code, which a database-backed code
-    // system keeps cheap (RxNorm caches what it has located), except where locate() goes to
-    // another server (HGVS, OCL): those codes aren't checked, and get no link.
+    // codeLink() where it has one (the SNOMED browser, loinc.org, the ICD-11 browser...), and
+    // $lookup on this server for the rest. A code that isn't there gets none - a link to a code
+    // that doesn't exist is worse than no link. Checking costs a locate() a code, which a
+    // database-backed code system keeps cheap, except where locate() goes to another server
+    // (HGVS, OCL): those codes aren't checked, and get no link.
     const checksCodes = factory != null && !(factory.locateCallsOut && factory.locateCallsOut());
     const csp = checksCodes ? await this.resolveCodeProvider(opContext, factory) : null;
     let cs = this.codeSystems.get(vurl);
@@ -925,6 +941,27 @@ class Provider {
    */
   static #isTHOPackage(pid) {
     return pid != null && pid.startsWith("hl7.terminology");
+  }
+
+  /**
+   * Does this server support the code system itself with a provider of its own (cs-loinc,
+   * cs-snomed...: not an ordinary CodeSystem resource)? (A client sends such a code system as a
+   * tx-resource only with a role: see TerminologyWorker.refuseSpecialCodeSystem.
+   * modules.tx.specialCodeSystems adds others. CodeSystem resources, fhir.tx.support's included,
+   * aren't special unless listed there: other packages have copies of some of them, with other
+   * versions - US Core 3.1.1 has CDC race and ethnicity as 3.1.1 - and clients send those.)
+   * @param {string} url - with or without |version
+   * @returns {string|null} why: 'provider', or null if it isn't
+   */
+  specialCodeSystem(url) {
+    const u = String(url || '').split('|')[0];
+    if (!u) {
+      return null;
+    }
+    if (this.codeSystemFactories && this.codeSystemFactories.has(u)) {
+      return 'provider';
+    }
+    return null;
   }
 
   /**

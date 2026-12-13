@@ -1,6 +1,8 @@
+const { isStringParameter } = require('../library/parameter-types');
 const { TerminologyError} = require('../library/errors');
 const { parseVCL, vclFromImplicitUrl, VCL_URI } = require('../../vcl/vcl-parser');
 const { CodeSystem } = require('../library/codesystem');
+const { ScopeLog, findIn, supplementsIn, versionsIn, sameUrlSupplementsIn, resourceHash } = require('../library/scope-log');
 const ValueSet = require('../library/valueset');
 const {VersionUtilities} = require("../../library/fhir/version-utilities");
 const {getValuePrimitive} = require("../../library/utils/utilities");
@@ -16,6 +18,8 @@ const {editionName} = require("../sct/editions");
 // source of truth without a circular require. Express lower-cases header names.
 const CACHE_ID_HEADER = 'x-cache-id';
 const auth = require('../../library/security/auth');
+// the tx role that lets a client send a code system the server supports itself (refuseSpecialCodeSystem)
+const SPECIAL_CODE_SYSTEM_ROLE = 'upload-special-code-systems';
 // the cache limit issues, to which a client not logged in is told it could have a bigger cache
 const LIMIT_ISSUES = new Set(['CACHE_ID_DISCARDED_TOO_BIG', 'CACHE_REQUEST_TOO_BIG', 'CACHE_START_TOO_BIG']);
 
@@ -122,46 +126,23 @@ class TerminologyWorker {
    * @returns {CodeSystem|ValueSet|null} Found resource or null
    */
   findInAdditionalResources(url, version = '', resourceType, error = true) {
-    if (!this.additionalResources || this.additionalResources.length === 0) {
-      return null;
+    const { resources, log } = this.#scope();
+    const found = findIn(resources, url, version, resourceType, error, () => this.deadCheck('findInAdditionalResources'));
+    if (log) {
+      log.record('find', [url || '', version || '', resourceType, !!error], found ? resourceHash(found) : '');
     }
+    return found;
+  }
 
-    const matches = [];
-
-    for (const resource of this.additionalResources) {
-      this.deadCheck('findInAdditionalResources');
-
-      if (url && ((resource.url === url) || (resource.vurl === url)) &&
-        (!version || VersionUtilities.versionMatchesByAlgorithm(version, resource.version, resource.versionAlgorithm()))) {
-
-        if (resource.resourceType !== resourceType) {
-          if (error) {
-            throw new Error(`Attempt to reference ${url} as a ${resourceType} when it's a ${resource.resourceType}`);
-          } else {
-            return null;
-          }
-        }
-        matches.push(resource);
-      }
-    }
-
-    if (matches.length === 0) {
-      return null;
-    } else {
-      // Find the latest version
-      let latest = 0;
-      for (let i = 1; i < matches.length; i++) {
-        if (VersionUtilities.isSemVer(matches[latest].version) && VersionUtilities.isSemVer(matches[i].version) &&  VersionUtilities.isThisOrLater(matches[latest].version, matches[i].version)) {
-          latest = i;
-        }
-      }
-      const found = matches[latest];
-      // enable for logging
-      // if (this.additionalResourcesCacheId && this.log) {
-      //   this.log.info(`cache-id '${this.additionalResourcesCacheId}': using cached ${found.resourceType} ${found.url}${found.version ? '|' + found.version : ''} for lookup of ${url}${version ? '|' + version : ''}`);
-      // }
-      return found;
-    }
+  /**
+   * The resources the request brought (tx-resource, or its client cache), and, while an expansion
+   * that may be cached is running, the log of what it looks for in them (tx/library/scope-log.js):
+   * the queries here read the list itself, and log what they find
+   * @returns {{resources: Object[], log: ScopeLog|null}}
+   */
+  #scope() {
+    const log = ScopeLog.of(this.additionalResources);
+    return log ? { resources: log.raw, log } : { resources: this.additionalResources || [], log: null };
   }
 
   /**
@@ -223,7 +204,8 @@ class TerminologyWorker {
       }
     }
     if (provider && checkVer) {
-      this.checkVersion(url, provider.version(), params, provider.versionAlgorithm(), op);
+      this.checkVersion(url, provider.version(), params, provider.versionAlgorithm(), op,
+        typeof provider.versionMatches === 'function' ? (criteria, v) => provider.versionMatches(criteria, v) : null);
     }
 
     return provider;
@@ -267,15 +249,23 @@ class TerminologyWorker {
    */
   async listVersions(url) {
     const versions = new Set();
+    // the ones that are known but can't be used for codes (content example or not-present): still
+    // listed, and presentVersionList says so (triage B12)
+    const unusable = this.provider.unusableCodeSystemVersions ? this.provider.unusableCodeSystemVersions(url) : new Map();
 
     // Check additional resources (a supplement can have the url of the code system it supplements,
     // but its version is not a version of that code system)
-    if (this.additionalResources) {
-      for (const resource of this.additionalResources) {
-        this.deadCheck('listVersions-additional');
-        if (resource.resourceType === 'CodeSystem' && resource.content !== 'supplement' && resource.url === url && resource.version) {
-          versions.add(resource.version);
-        }
+    const { resources, log } = this.#scope();
+    const additional = versionsIn(resources, url, () => this.deadCheck('listVersions-additional'));
+    if (log) {
+      log.record('versions', [url], additional.map(v => `${v.version}|${v.content}`).join(','));
+    }
+    for (const { version, content } of additional) {
+      versions.add(version);
+      if (['example', 'not-present'].includes(content)) {
+        unusable.set(version, content);
+      } else {
+        unusable.delete(version);
       }
     }
 
@@ -286,7 +276,10 @@ class TerminologyWorker {
       versions.add(version);
     }
 
-    return Array.from(versions).sort();
+    const result = Array.from(versions).sort();
+    // not enumerable: the list is still a list of versions to compare with
+    Object.defineProperty(result, 'unusable', { value: unusable, enumerable: false });
+    return result;
   }
 
   async listDisplaysFromCodeSystem(displays, cs, c) {
@@ -298,7 +291,7 @@ class TerminologyWorker {
   listDisplaysFromConcept(displays, c) {
     // list all known provided displays
     // todo: supplements
-    for (let ccd of c.designations || []) {
+    for (let ccd of c.designation || []) {
       displays.addDesignationFromConcept(ccd);
     }
   }
@@ -308,7 +301,7 @@ class TerminologyWorker {
       displays.baseLang = this.languages.parse(vs.language);
       displays.addDesignation(true, "active", '', '', c.display.trim());
     }
-    for (let cd of c.designations || []) {
+    for (let cd of c.designation || []) {
       // see https://chat.fhir.org/#narrow/stream/179202-terminology/topic/ValueSet.20designations.20and.20languages
       displays.addDesignationFromConcept(cd);
     }
@@ -354,7 +347,8 @@ class TerminologyWorker {
       }
       let chosen = statedSupplements ? list.find(cs => cs.version && statedSupplements.has(cs.vurl)) : null;
       if (!chosen) {
-        chosen = list.find(cs => (this.additionalResources || []).includes(cs));
+        const { resources } = this.#scope(); // (which were the request's: the supplements query logged them)
+        chosen = list.find(cs => resources.includes(cs));
       }
       if (!chosen) {
         chosen = list.reduce((a, b) => (VersionUtilities.compareVersionsGeneral(b.version, a.version) > 0 ? b : a));
@@ -369,53 +363,15 @@ class TerminologyWorker {
 
     supplements.push(...this.provider.loadSupplements(url, version, statedSupplements));
 
-    if (!this.additionalResources) {
-      return supplements;
+    const { resources, log } = this.#scope();
+    const additional = supplementsIn(resources, url, version, statedSupplements, () => this.deadCheck('loadSupplements'));
+    if (log) {
+      log.record('supplements', [url || '', version || '', statedSupplements ? [...statedSupplements].sort() : null],
+        additional.map(resourceHash).join(','));
     }
-
-    for (const resource of this.additionalResources) {
-      this.deadCheck('loadSupplements');
-      if (resource.resourceType === 'CodeSystem' && resource instanceof CodeSystem) {
-        const cs = resource;
-        // Check if this code system supplements the target URL
-        // (supplementsUrl rather than jsonObj.supplements: a resource from the shared
-        // resource cache answers it without being loaded - see resource-cache-sqlite.js)
-        const supplementsUrl = cs.supplementsUrl;
-
-        if (!supplementsUrl) {
-          continue;
-        }
-
-        // we consider either global supplements or specified supplements
-        if (!(cs.isGlobalSupplement() || (statedSupplements && (statedSupplements.has(cs.url) || statedSupplements.has(cs.vurl))))) {
-          continue;
-        }
-        if (this.hasSupplement(cs, supplements)) {
-          continue;
-        }
-        // Handle exact URL match (no version specified in supplements field)
-        if (supplementsUrl === url) {
-          supplements.push(cs);
-          continue;
-        }
-
-        // Handle versioned URL (format: url|version)
-        if (supplementsUrl.startsWith(`${url}|`)) {
-          if (!version) {
-            // No version specified in search, include all supplements for this URL
-            supplements.push(cs);
-          } else {
-            // Version specified, check if it matches the tail of supplements URL
-            const supplementsVersion = supplementsUrl.substring(`${url}|`.length);
-            // not every code system's versions are semver (SNOMED CT's are URIs, ICF's are dates):
-            // versionMatches throws on those, so match by the version's own algorithm, as
-            // CodeSystem.isSupplementFor does for the server's own supplements
-            if (supplementsVersion === version || VersionUtilities.versionMatchesByAlgorithm(supplementsVersion, version,
-                VersionUtilities.guessVersionAlgorithmFromVersion(version))) {
-              supplements.push(cs);
-            }
-          }
-        }
+    for (const cs of additional) {
+      if (!this.hasSupplement(cs, supplements)) {
+        supplements.push(cs);
       }
     }
 
@@ -652,6 +608,17 @@ class TerminologyWorker {
   // ========== Parameter Handling ==========
 
   /**
+   * Refuse a POST whose body is a resource other than Parameters
+   * @param {express.Request} req
+   */
+  checkBodyIsParameters(req) {
+    if (req.method === 'POST' && req.body && req.body.resourceType && req.body.resourceType !== 'Parameters') {
+      let langs = Languages.fromAcceptLanguage(req.headers?.['accept-language'], this.languages, true, true);
+      throw new Issue('error', 'invalid', null, 'Wrong_type_for_resource_expected', this.i18n.translate('Wrong_type_for_resource_expected', langs, ["Parameters", req.body.resourceType])).handleAsOO(400);
+    }
+  }
+
+  /**
    * Build a Parameters resource from the request
    * Handles GET query params, POST form body, and POST Parameters resource
    * @param {express.Request} req
@@ -660,12 +627,10 @@ class TerminologyWorker {
   buildParameters(req) {
     let params;
 
+    this.checkBodyIsParameters(req);
     // If POST with Parameters resource, use directly
     if (req.method === 'POST' && req.body && req.body.resourceType === 'Parameters') {
       params = req.body;
-    } else if (req.method === 'POST' && req.body && req.body.resourceType) {
-      let langs = this.languages.parse(req.headers['accept-language']);
-      throw new Issue('error', 'invalid', null, 'Wrong_type_for_resource_expected', this.i18n.translate('Wrong_type_for_resource_expected', langs, ["Parameters", req.body.resourceType])).handleAsOO(400);
     } else {
       // Convert query params or form body to Parameters
       const source = req.method === 'POST' ? {...req.query, ...req.body} : req.query;
@@ -690,9 +655,9 @@ class TerminologyWorker {
             // Assume it's a complex type like Coding or CodeableConcept
             params.parameter.push(this.buildComplexParameter(name, value));
           }
-        } else if (value == 'true') {
+        } else if (value == 'true' && !isStringParameter(name)) {
           params.parameter.push({name, valueBoolean: true});
-        } else if (value == 'false') {
+        } else if (value == 'false' && !isStringParameter(name)) {
           params.parameter.push({name, valueBoolean: false});
         } else {
           params.parameter.push({name, valueString: String(value)});
@@ -707,10 +672,9 @@ class TerminologyWorker {
 
   /**
    * Normalise the cache-id from the `${CACHE_ID_HEADER}` header into a `cache-id`
-   * parameter, so all downstream code can read the cache-id the same way whether
-   * the client sent it as a header (the going-forward mechanism) or, for now, still
-   * as a parameter. If a cache-id parameter is already present it is left as-is, so
-   * an explicit parameter wins and there's no surprising override.
+   * parameter, so all downstream code can read the cache-id the same way. A client
+   * can't send the cache-id parameter itself: it's withdrawn, and the request is
+   * refused before it gets here (parameter-types.js)
    * @param {express.Request} req
    * @param {Object} params - Parameters resource (mutated in place)
    */
@@ -793,11 +757,13 @@ class TerminologyWorker {
     for (const param of params.parameter) {
       this.deadCheck('collectSuppliedResources');
       if (param.name === 'tx-resource' && param.resource) {
+        await this.refuseSpecialCodeSystem(param.resource);
         const res = await this.wrapRawResourceAsync(param.resource);
         if (res) {
           txResources.push(res);
         }
       } else if ((param.name === 'valueSet' || param.name === 'codeSystem') && param.resource && param.resource.url) {
+        await this.refuseSpecialCodeSystem(param.resource);
         const res = await this.wrapRawResourceAsync(param.resource);
         if (res) {
           primaryResources.push(res);
@@ -805,6 +771,44 @@ class TerminologyWorker {
       }
     }
     return { txResources, primaryResources };
+  }
+
+  /**
+   * A client may send a code system this server supports itself (Provider.specialCodeSystem: a
+   * provider of its own like LOINC or SNOMED CT; or one listed in modules.tx.specialCodeSystems) only when it is logged in with the tx role
+   * 'upload-special-code-systems', which an administrator gives: otherwise 403, saying to leave it
+   * out (the server uses its own), or to ask the server's administrator. Clients sent their own
+   * copies (all of LOINC from a national package, the 11073 code system), which then took the
+   * place of the server's, and cost seconds to read (tx.fhir.org, 2026-12)
+   * @param {Object} resource - as sent (JSON)
+   */
+  async refuseSpecialCodeSystem(resource) {
+    if (!resource || resource.resourceType !== 'CodeSystem' || typeof resource.url !== 'string') {
+      return;
+    }
+    const ctx = this.opContext || {};
+    const url = resource.url.split('|')[0];
+    const why = ctx.specialCodeSystems && ctx.specialCodeSystems.has(url) ? 'configuration'
+      : (this.provider && typeof this.provider.specialCodeSystem === 'function' ? this.provider.specialCodeSystem(url) : null);
+    if (!why) {
+      return;
+    }
+    if (ctx.mayUploadSpecial === undefined) {
+      // asked once per request
+      ctx.mayUploadSpecial = typeof ctx.mayUploadSpecialCheck === 'function' ? !!(await ctx.mayUploadSpecialCheck()) : false;
+    }
+    if (ctx.mayUploadSpecial) {
+      return;
+    }
+    const what = url + (resource.version ? '|' + resource.version : '');
+    const params = [what, SPECIAL_CODE_SYSTEM_ROLE, ctx.administratorEmail || 'the administrator of this server'];
+    if (this.log) {
+      this.log.info(`[${ctx.id || '-'}] refused: ${what} sent as a tx-resource (special: ${why}) without the ${SPECIAL_CODE_SYSTEM_ROLE} role`);
+    }
+    const err = new Issue('error', 'forbidden', null, 'TX_SPECIAL_CODE_SYSTEM_SENT',
+      this.i18n.translate('TX_SPECIAL_CODE_SYSTEM_SENT', ctx.langs, params), null, 403).handleAsOO(403);
+    err.msgParams = params;
+    throw err;
   }
 
   /**
@@ -819,9 +823,10 @@ class TerminologyWorker {
     // primary resource is included.
     const { txResources, primaryResources } = await this.collectSuppliedResources(params);
 
-    // Check for cache-id. An explicit cache-id *parameter* wins; otherwise fall
-    // back to the cache-id the middleware lifted off the X-Cache-Id header onto
-    // the operation context. This fallback is what makes the header work on the
+    // Check for cache-id: the parameter applyCacheIdHeader made from the X-Cache-Id
+    // header, or the cache-id the middleware lifted off the header onto the operation
+    // context (a client's own cache-id parameter is refused before this). The context
+    // is what makes the header work on the
     // op paths that don't route their Parameters through buildParameters
     // (expand, related, batch-validate) or that hand setupAdditionalResources a
     // raw req.body (lookup) - previously those silently ignored a front-loaded
@@ -885,8 +890,8 @@ class TerminologyWorker {
       }
       this.additionalResourcesCacheId = cacheId;
     } else {
-      // No cache-id, just use the tx-resources directly
-      this.additionalResources = txResources;
+      // No cache-id, use both tx-resources and primary inline resources directly
+      this.additionalResources = txResources.concat(primaryResources);
     }
   }
 
@@ -1239,15 +1244,22 @@ class TerminologyWorker {
     return result;
   }
 
-  checkVersion(url, version, params, versionAlgorithm, op) {
+  /**
+   * @param {Function} [matches] (criteria, version) -> whether a requested version matches: the
+   *   provider's own rule where it has one (versionMatches), else versionMatchesByAlgorithm
+   */
+  checkVersion(url, version, params, versionAlgorithm, op, matches = null) {
     if (params) {
       let list = params.rulesForSystem(url);
       for (let t of list) {
         if (t.mode === 'check' && !t.vs) {
-          if (!VersionUtilities.versionMatchesByAlgorithm(t.version, version, versionAlgorithm)) {
-            let issue = new Issue("error", "exception", null, 'VALUESET_VERSION_CHECK', this.i18n.translate('VALUESET_VERSION_CHECK', params.FHTTPLanguages, [url, version, t.version]), 'version-error', 400);
+          if (!(matches ? matches(t.version, version) : VersionUtilities.versionMatchesByAlgorithm(t.version, version, versionAlgorithm))) {
+            const displayVersion = (version === null || version === undefined || version === '')
+              ? this.i18n.translate('TX_NO_VERSION', params.FHTTPLanguages)
+              : version;
+            let issue = new Issue("error", "exception", null, 'VALUESET_VERSION_CHECK', this.i18n.translate('VALUESET_VERSION_CHECK', params.FHTTPLanguages, [url, displayVersion, t.version]), 'version-error', 400);
             if (op) {
-              op.addIssue(issue);
+              op.addIssueIfNew(issue);
             } else {
               throw issue;
             }
@@ -1330,12 +1342,13 @@ class TerminologyWorker {
    * @param {string} url - the code system the operation is looking up
    */
   noteSupplementsWithCodeSystemUrl(url) {
-    for (const resource of this.additionalResources || []) {
-      // supplementsUrl first: it's read from a cached resource's index, without loading it
-      const supplements = resource.supplementsUrl;
-      if (supplements && resource.resourceType === 'CodeSystem' && resource.url === url && supplements.split('|')[0] === url) {
-        this.opContext.noteSameUrlSupplement(resource.vurl || url);
-      }
+    const { resources, log } = this.#scope();
+    const found = sameUrlSupplementsIn(resources, url);
+    if (log) {
+      log.record('same-url-supplements', [url], found.join(','));
+    }
+    for (const vurl of found) {
+      this.opContext.noteSameUrlSupplement(vurl);
     }
   }
 
@@ -1367,8 +1380,11 @@ class TerminologyWorker {
   }
 
   presentVersionList(items) {
-    // a code system with no version is listed as one (null): say so, rather than 'null'
-    const list = items.map(v => (v === null || v === undefined || v === '') ? '(no version)' : v);
+    // a code system with no version is listed as one (null): say so, rather than 'null'; and a
+    // version that is known but can't be used (listVersions) says why
+    const unusable = items.unusable || new Map();
+    const list = items.map(v => (v === null || v === undefined || v === '') ? '(no version)'
+      : unusable.has(v) ? this.i18n.translate('CODESYSTEM_VERSION_NOT_USABLE', this.opContext ? this.opContext.langs : null, [v, unusable.get(v)]) : v);
     if (list.length === 0) return '';
     if (list.length === 1) return list[0];
     if (list.length === 2) return `${list[0]} or ${list[1]}`;
@@ -1377,7 +1393,7 @@ class TerminologyWorker {
 
   checkNoLockedDate(url, compose) {
     if (compose.lockedDate) {
-      throw new Issue("error", "business-rule", null, null, `Cannot process ValueSet ${url} due to the presence of a lockedDate on the compose`);
+      throw new Issue("error", "business-rule", null, null, `Cannot process ValueSet ${url} due to the presence of a lockedDate on the compose`, null, 422);
     }
     return true;
   }
@@ -1430,6 +1446,7 @@ module.exports = {
   TerminologyWorker,
   TerminologySetupError,
   CACHE_ID_HEADER,
+  SPECIAL_CODE_SYSTEM_ROLE,
   Unknown_Code_in_VersionSCT,
   SCTVersion
 };

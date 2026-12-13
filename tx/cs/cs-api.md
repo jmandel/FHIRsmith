@@ -198,6 +198,7 @@ await provider.filterFinish(ctx);
 | Method | Default | Description |
 |---|---|---|
 | `doesFilter(prop, op, value)` | `false` | Return `true` if the given filter property/operator/value combination is supported. |
+| `filterConceptCodes(prop, op, value)` | a `concept`/`code` filter's value (each code of an `in` list) for `=`, `is-a`, `is-not-a`, `descendent-of`, `child-of`, `descendent-leaf`, `generalizes`, `in`; else `[]` | The codes of this code system an include filter names. The workers check each is there before the filter is used, and report an unknown one as `errorsForInvalidCodes` says (an error, or the include left out with a warning). Override to add other filter properties whose values are codes (SNOMED CT: `moduleId`, attributes). |
 | `getPrepContext(iterate)` | Returns a `FilterExecutionContext` | Returns the shared context object that will be passed to all subsequent filter calls. |
 | `filter(ctx, prop, op, value)` | *must override if filters supported* | Registers a single filter clause. |
 | `searchFilter(ctx, text, sort)` | throws | Registers a free-text search filter. |
@@ -283,7 +284,7 @@ These methods are on **`CodeSystemProvider`**:
 
 | Method | Default | Description |
 |---|---|---|
-| `registerConceptMaps(list)` | no-op | Called at startup; the provider should add any implicit `ConceptMap` resources it owns to `list`. |
+| `registerConceptMaps(list)` | no-op (async) | Called at startup; the provider should add any implicit `ConceptMap` resources it owns to `list`. |
 | `getTranslations(coding, target)` | `null` | Returns `CodeTranslation[]` mapping the given `coding` to the `target` system, or `null` if no translation is available. |
 
 These methods are on **`CodeSystemFactoryProvider`**:

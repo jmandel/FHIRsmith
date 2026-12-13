@@ -430,22 +430,31 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
     }
 
     const intervalMs = this._refreshIntervalMs();
-    this.refreshTimer = setTimeout(async () => {
-      let next = intervalMs;
-      try {
-        await this.refreshValueSets();
-        this._failedSyncs = 0;
-      } catch (error) {
-        debugLog(error);
-        this._failedSyncs = (this._failedSyncs || 0) + 1;
-        next = this._retryDelayMs(this._failedSyncs);
-        vsacLog.error(`scheduled sync failed (next try in ${Math.round(next / 60000)} min): ${error.message}`);
-      } finally {
-        if (!this._stopped) {
-          this._startRefreshTimer(next);
-        }
-      }
+    this.refreshTimer = setTimeout(() => {
+      void this._scheduledRefresh(intervalMs);
     }, delayMs ?? intervalMs);
+  }
+
+  /**
+   * A scheduled refresh, and the timer for the next one (sooner, after a failure). Catches its
+   * own errors: the timer doesn't wait for it
+   * @private
+   */
+  async _scheduledRefresh(intervalMs) {
+    let next = intervalMs;
+    try {
+      await this.refreshValueSets();
+      this._failedSyncs = 0;
+    } catch (error) {
+      debugLog(error);
+      this._failedSyncs = (this._failedSyncs || 0) + 1;
+      next = this._retryDelayMs(this._failedSyncs);
+      vsacLog.error(`scheduled sync failed (next try in ${Math.round(next / 60000)} min): ${error.message}`);
+    } finally {
+      if (!this._stopped) {
+        this._startRefreshTimer(next);
+      }
+    }
   }
 
   /**
@@ -1429,39 +1438,36 @@ class VSACValueSetProvider extends AbstractValueSetProvider {
 
     const db = await this.database._getReadConnection();
 
-    const rows = await new Promise((resolve, reject) => {
-      db.all(
-          `SELECT 'event' AS kind,
-                  url,
-                  version,
-             timestamp AS ts,
-             event_type,
-             NULL AS status,
-             NULL AS error_message,
-             NULL AS finished_at,
-             NULL AS total_fetched,
-             NULL AS total_new,
-             NULL AS total_updated
-           FROM vsac_events
-           UNION ALL
-          SELECT 'run' AS kind,
-                 NULL,
-                 NULL,
-                 started_at AS ts,
-                 NULL AS event_type,
-                 status,
-                 error_message,
-                 finished_at,
-                 total_fetched,
-                 total_new,
-                 total_updated
-          FROM vsac_runs
-          ORDER BY ts DESC
-            LIMIT 200`,
-          [],
-          (err, rows) => err ? reject(err) : resolve(rows)
-      );
-    });
+    const rows = await db.all(
+      `SELECT 'event' AS kind,
+              url,
+              version,
+         timestamp AS ts,
+         event_type,
+         NULL AS status,
+         NULL AS error_message,
+         NULL AS finished_at,
+         NULL AS total_fetched,
+         NULL AS total_new,
+         NULL AS total_updated
+       FROM vsac_events
+       UNION ALL
+      SELECT 'run' AS kind,
+             NULL,
+             NULL,
+             started_at AS ts,
+             NULL AS event_type,
+             status,
+             error_message,
+             finished_at,
+             total_fetched,
+             total_new,
+             total_updated
+      FROM vsac_runs
+      ORDER BY ts DESC
+        LIMIT 200`,
+      []
+    );
 
     // ISO date (YYYY-MM-DD UTC) for grouping
     const dayKey = ts => ts

@@ -32,6 +32,7 @@ function library(text) {
 
 function txConfig(extra = {}) {
   return {
+    server: { administratorEmail: 'admin@example.org' },
     modules: {
       tx: {
         enabled: true,
@@ -44,6 +45,19 @@ function txConfig(extra = {}) {
 }
 
 describe('config-check', () => {
+  test('modules.tx.packageServers: a non-empty list of urls', () => {
+    expect(check(txConfig({ packageServers: ['https://packages.example.org/packages'] })).errors).toEqual([]);
+    expect(where(check(txConfig({ packageServers: [] })).errors)).toEqual(['modules.tx.packageServers']);
+    expect(where(check(txConfig({ packageServers: ['ftp://x'] })).errors)).toEqual(['modules.tx.packageServers[0]']);
+    expect(where(check(txConfig({ packageServers: 'https://x' })).errors)).toEqual(['modules.tx.packageServers']);
+  });
+
+  test('modules.tx.packageServerTimeout: seconds, above 0', () => {
+    expect(check(txConfig({ packageServerTimeout: 10 })).errors).toEqual([]);
+    expect(where(check(txConfig({ packageServerTimeout: 0 })).errors)).toEqual(['modules.tx.packageServerTimeout']);
+    expect(where(check(txConfig({ packageServerTimeout: 'soon' })).errors)).toEqual(['modules.tx.packageServerTimeout']);
+  });
+
   test('the command line flags', () => {
     expect(wantsCheck(['--check'])).toBe(true);
     expect(wantsCheck(['-t'])).toBe(true);
@@ -65,8 +79,17 @@ describe('config-check', () => {
     expect(report.warnings.filter(w => !w.where.startsWith('modules.publisher.sessionSecret'))).toEqual([]);
   });
 
+  test('ips: Fetch Summary\'s servers need a URL', () => {
+    const ips = (summary) => check({ server: { administratorEmail: 'admin@example.org' }, modules: { ips: { enabled: true, summary } } });
+    const good = ips({ servers: [{ name: 'HAPI', url: 'https://hapi.fhir.org/baseR4' }, { url: 'https://x.example.org/fhir', username: 'u', password: 'p' }], allowPrivateAddresses: false, timeout: 30, maxMB: 10 });
+    expect(good.errors).toEqual([]);
+    expect(good.warnings.filter(w => w.where.startsWith('modules.ips.summary'))).toEqual([]);
+    expect(where(ips({ servers: [{ name: 'no url' }, { url: 'ftp://x' }] }).errors)).toEqual(expect.arrayContaining(['modules.ips.summary.servers[0].url', 'modules.ips.summary.servers[1].url']));
+    expect(where(ips({ serverz: [] }).warnings)).toContain('modules.ips.summary.serverz');
+  });
+
   test('an unknown setting is a warning, with the setting it may have meant', () => {
-    const report = check({ servr: {}, server: { port: 3000, prot: 1 }, ...txConfig({ cacheTimout: 30 }) });
+    const report = check({ servr: {}, ...txConfig({ cacheTimout: 30 }), server: { port: 3000, prot: 1, administratorEmail: 'admin@example.org' } });
     expect(report.ok).toBe(true);
     expect(where(report.warnings)).toEqual(expect.arrayContaining(['servr', 'server.prot', 'modules.tx.cacheTimout']));
     expect(report.warnings.find(w => w.where === 'modules.tx.cacheTimout').message).toContain('did you mean cacheTimeout?');
@@ -106,6 +129,17 @@ describe('config-check', () => {
     expect(check({}).notes.some(n => n.where === 'auth')).toBe(true);
   });
 
+  test('auth.hl7, and hl7: and id administrators, are known', () => {
+    const report = check({
+      auth: {
+        sessionSecret: 'x', publicUrl: 'https://tx.example.org', administrators: ['hl7:boss@example.org', 'hl7:#005ABC', 'github:#77', 'google:#1001', 'hl7:no-at-sign'],
+        hl7: { clientId: 'id', clientSecret: 's', issuer: 'https://test.my.site.com/portal' }
+      }
+    });
+    expect(where(report.warnings)).toEqual([]);
+    expect(where(report.errors)).toEqual(['auth.administrators[4]']);
+  });
+
   test('an unknown module is a warning', () => {
     const report = check({ modules: { txx: { enabled: true } } });
     expect(report.warnings[0].where).toBe('modules.txx');
@@ -120,7 +154,7 @@ describe('config-check', () => {
 
   test('types, ranges, allowed values and schedules', () => {
     const report = check({
-      server: { port: 70000, memory: { rejectFraction: 1.5 } },
+      server: { port: 70000, administratorEmail: 'admin@example.org', memory: { rejectFraction: 1.5 } },
       logging: { level: 'loud' },
       modules: {
         packages: { enabled: true, database: 'p.db', crawler: { schedule: '61 * * * *', signatures: 'maybe', maxFiles: 0 } },
@@ -159,6 +193,16 @@ describe('config-check', () => {
   test('a required setting', () => {
     const report = check({ modules: { tx: { enabled: true, endpoints: [{ fhirVersion: '4.0' }] } } });
     expect(where(report.errors)).toEqual(expect.arrayContaining(['modules.tx.librarySource', 'modules.tx.endpoints[0].path']));
+  });
+
+  test('the tx module needs the administrator\'s email address', () => {
+    const rest = txConfig();
+    delete rest.server;
+    expect(where(check(rest).errors)).toEqual(['server.administratorEmail']);
+    expect(where(check({ ...rest, server: { administratorEmail: 'nobody' } }).errors)).toEqual(['server.administratorEmail']);
+    expect(check(txConfig()).errors).toEqual([]);
+    expect(check(txConfig({ specialCodeSystems: ['http://example.org/cs'] })).errors).toEqual([]);
+    expect(where(check(txConfig({ specialCodeSystems: 'http://example.org/cs' })).errors)).toEqual(['modules.tx.specialCodeSystems']);
   });
 
   test('a replaced setting is an error that names its replacement', () => {
@@ -209,6 +253,16 @@ describe('config-check', () => {
       expect.stringContaining('a source is type:details')
     ]));
     expect(report.errors.length).toBe(5);
+  });
+
+  test('the library: a retired source type says what to use instead', () => {
+    const report = check(txConfig({ librarySource: library('base:\n  url: https://example.org\nsources:\n  - rxnorm:rxnorm-11022026.db\n  - rxnorm-v2:rxnorm-11022026-v2.db\n') }));
+    expect(report.errors.map(e => e.message)).toEqual([expect.stringContaining('\'rxnorm\' is no longer a source type: RxNorm is served from a sqlite-v2 file')]);
+  });
+
+  test('the library: sqlite-v2, ndc-v2, unii-v2, and cpt-v2 source types are accepted', () => {
+    const report = check(txConfig({ librarySource: library('base:\n  url: https://example.org\nsources:\n  - sqlite-v2:omop.db\n  - ndc-v2!:ndc.db\n  - unii-v2:unii.db\n  - cpt-v2:cpt.db\n') }));
+    expect(report.errors).toEqual([]);
   });
 
   test('the library: no base url, and YAML that doesn\'t parse', () => {

@@ -66,6 +66,7 @@ class VirtualCodeSystemProvider extends CodeSystemProvider {
   status() { return {}; }
   versionNeeded() { return false; }
   versionAlgorithm() { return null; }
+  displaysAreOnlyAdvisory() { return false; } // the other server checks the displays
   hasSupplement() { return false; }
   valueSet() { return null; } // the code system's all-codes value set: not known here, and not needed
 
@@ -237,6 +238,10 @@ class VirtualCodeSystemProvider extends CodeSystemProvider {
   // $validate-code on the other server against a value set with just that include
 
   async doesFilter() { return true; } // the other server says, when the filter is used
+
+  // the codes a filter selects by (concept is-a etc.): checked by the workers with locate, as
+  // for any code system
+  filterConceptCodes(prop, op, value) { return super.filterConceptCodes(prop, op, value); }
 
   async getPrepContext(iterate) {
     return new FilterExecutionContext(iterate);

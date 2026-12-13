@@ -1,25 +1,12 @@
-# Stage 1: Build native modules
-FROM node:24-alpine AS builder
-
-WORKDIR /app
-
-# Install build dependencies for native modules (bcrypt, sqlite3)
-RUN apk add --no-cache python3 make g++
-
-# Install app dependencies
-COPY package*.json ./
-RUN npm ci --omit=dev
-
-# Stage 2: Runtime image (no build tools)
 FROM node:24-alpine
 
 WORKDIR /app
 
-# Copy installed node_modules from builder
-COPY --from=builder /app/node_modules ./node_modules
+# Install app dependencies (no native build tools required)
+COPY package*.json ./
+RUN npm ci --omit=dev
 
 # Bundle app source
-COPY package*.json ./
 COPY . .
 
 # Define build arguments for provenance. VERSION is also handed to the running

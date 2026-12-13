@@ -116,11 +116,18 @@ const validatorSpec = obj({
 
 const rateLimitWindow = obj({ windowMinutes: positive(), max: count() });
 
+// an email address (server.administratorEmail), as server.js checks it
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 const SERVER = obj({
   port: port(),
+  // who to ask (the tx module names it when it refuses a special code system): required to run tx
+  administratorEmail: str({ pattern: EMAIL, patternText: 'an email address' }),
   cors: any(), // handed to the cors package as is
   maxBodyMB: positive(),
   webBase: str(),
+  staticMaxAge: count(), // seconds browsers keep static files
+  unavailablePages: str(), // the folder nginx shows its 502 pages from (unavailable-pages.js)
   trustProxy: any(), // Express's "trust proxy": true, a number, an address list...
   memory: obj({
     rejectFraction: num({ above: 0, max: 1 }),
@@ -164,7 +171,7 @@ const SERVER = obj({
 
 // the modules' panels on the home page (server.js, modulePanels): homePage.order and
 // homePage.modules name them so
-const HOME_MODULES = ['packages', 'keys', 'xig', 'shl', 'vcl', 'registry', 'publisher', 'ext-tracker', 'testing', 'tester', 'ips', 'rest', 'folder', 'tx'];
+const HOME_MODULES = ['packages', 'keys', 'xig', 'shl', 'vcl', 'registry', 'publisher', 'ext-tracker', 'mappings', 'testing', 'tester', 'ips', 'rest', 'tracker', 'folder', 'tx'];
 const HOME_PANEL = obj({ title: str({ nonEmpty: true }), description: str({ nonEmpty: true }), hide: bool() });
 
 const TOP = obj({
@@ -190,10 +197,12 @@ const TOP = obj({
   auth: obj({
     database: str({ nonEmpty: true }),
     sessionSecret: str({ nonEmpty: true }),
-    administrators: arr(str({ pattern: /^(github:[A-Za-z0-9-]{1,39}|(google:)?[^\s@]+@[^\s@]+)$/, patternText: 'an email address, github:{name}, or google:{email}' })),
+    administrators: arr(str({ pattern: /^(github:[A-Za-z0-9-]{1,39}|github:#\d+|google:#\S+|hl7:#[A-Za-z0-9]+|((google|hl7):)?[^\s@]+@[^\s@]+)$/, patternText: 'an email address, github:{name}, google:{email}, hl7:{email}, or {provider}:#{id}' })),
     publicUrl: url(),
     github: obj({ clientId: str({ nonEmpty: true, required: true }), clientSecret: str({ nonEmpty: true, required: true }), callbackUrl: url() }),
     google: obj({ clientId: str({ nonEmpty: true, required: true }), clientSecret: str({ nonEmpty: true, required: true }), callbackUrl: url() }),
+    // HL7's member portal (Salesforce); issuer only to point at another site, e.g. a sandbox
+    hl7: obj({ clientId: str({ nonEmpty: true, required: true }), clientSecret: str({ nonEmpty: true, required: true }), callbackUrl: url(), issuer: url() }),
     cookieSecure: bool(),
     sessionHours: positive(),
     linkMinutes: int({ min: 1 }),
@@ -217,6 +226,8 @@ const TOP = obj({
     rsaBits: int({ values: [2048, 3072, 4096] })
   }),
   accessibility: obj({ checkPanel: bool() }),
+  // posting this server's existence to the server tracker (library/server/tracker-post.js)
+  tracker: obj({ post: bool(), url: url() }),
   logging: obj({
     level: str({ values: LOG_LEVELS }),
     console: bool(),
@@ -328,6 +339,10 @@ const MODULES = {
     enabled: bool(),
     librarySource: str({ nonEmpty: true, required: true }),
     publishLibrarySource: bool(),
+    // where npm: sources and the core packages come from (default packages2.fhir.org)
+    packageServers: arr(url(), { nonEmpty: true }),
+    // seconds a package server may take to answer for a package's versions (default: no limit)
+    packageServerTimeout: positive(),
     snomed: obj({ load: str({ values: ['read', 'mmap'] }), prewarm: arr(str({ nonEmpty: true })), read: arr(str({ nonEmpty: true })) }),
     cacheTimeout: positive(),
     cacheMaxConcepts: count(),
@@ -336,10 +351,13 @@ const MODULES = {
     cacheResendMaxConcepts: count(),
     cacheResendPrimary: bool(),
     uncachedMaxBodyMB: num({ min: 0 }),
+    // more code systems that a client may send only with the upload-special-code-systems role
+    specialCodeSystems: arr(str({ nonEmpty: true })),
     usageTrackerMaxCodes: count(),
     usageTrackerMaxCodeLength: count(),
     languageTagCacheSize: count(),
     filterMemoMaxConcepts: count(),
+    eclCacheMaxConcepts: count(),
     instanceCode: str({ pattern: /^[A-Za-z0-9]{1,16}$/, patternText: '1-16 letters and digits' }),
     syndication: obj({ enabled: bool() }),
     closure: obj({
@@ -406,7 +424,35 @@ const MODULES = {
     enabled: bool(),
     folders: arr(obj({ name: str({ nonEmpty: true }), folder: str({ nonEmpty: true, required: true }), url: str({ required: true }), enabled: bool() }))
   }),
+  // the server tracker's receiving end (tracker/readme.md)
+  tracker: obj({ enabled: bool(), file: str({ nonEmpty: true }), keepHours: positive(), maxServers: int({ min: 1 }), postsPerHour: count() }),
   'ext-tracker': obj({ enabled: bool(), database: str({ nonEmpty: true }), url: str({ nonEmpty: true }), token: str(), connections: int({ min: 1 }) }),
+  // mappings/readme.md: MySQL only
+  mappings: obj({
+    enabled: bool(),
+    database: obj({
+      // optional: the rest module's database settings have it, and these are written the same way
+      type: str({ values: ['mysql'] }),
+      host: str({ nonEmpty: true }),
+      port: port(),
+      socketPath: str({ nonEmpty: true }),
+      database: str({ nonEmpty: true, required: true }),
+      user: str({ nonEmpty: true, required: true }),
+      password: retired('MySQL passwords don\'t go in config.json: use passwordEnv (an environment variable) or passwordFile'),
+      passwordEnv: str({ nonEmpty: true }),
+      passwordFile: str({ nonEmpty: true }),
+      serverPublicKeyFile: str({ nonEmpty: true }),
+      allowPublicKeyRetrieval: bool(),
+      connections: int({ min: 1 })
+    }),
+    tasks: obj({ pollSeconds: positive(), staleSeconds: positive(), concurrency: int({ min: 1 }) }),
+    // the largest upload, and file read from a package (MB)
+    maxUploadMB: positive(),
+    // the largest closure a version may have, in rows a concept
+    maxClosurePerConcept: positive(),
+    // the tx endpoint (an R5 one on this server) that publishes its code systems
+    txServer: str({ nonEmpty: true })
+  }),
   testing: obj({
     enabled: bool(),
     database: str({ nonEmpty: true }),
@@ -451,6 +497,8 @@ const MODULES = {
   ips: obj({
     enabled: bool(),
     database: str({ nonEmpty: true }),
+    // where the R4 core package the reports run on comes from (default packages2.fhir.org)
+    packageServers: arr(url()),
     adminUsername: obsolete(NO_LOGIN),
     adminPassword: obsolete(NO_LOGIN),
     // only for the projects' AI keys, if there is no aiKeySecret: they were encrypted with it
@@ -489,6 +537,12 @@ const MODULES = {
       trustOwnShl: bool(),
       trust: arr(obj({ kid: str({ nonEmpty: true }), name: str(), certFile: str({ nonEmpty: true }), certificate: str({ nonEmpty: true }) }))
     }),
+    summary: obj({
+      servers: arr(obj({ name: str(), url: url({ required: true }), token: str({ nonEmpty: true }), username: str({ nonEmpty: true }), password: str() })),
+      allowPrivateAddresses: bool(),
+      timeout: positive(),
+      maxMB: positive()
+    }),
     validator: validatorSpec
   }),
   // rest/README.md: where each endpoint is and which database it uses; the rest of an
@@ -510,6 +564,9 @@ const MODULES = {
         password: retired('MySQL passwords don\'t go in config.json: use passwordEnv (an environment variable) or passwordFile'),
         passwordEnv: str({ nonEmpty: true }),
         passwordFile: str({ nonEmpty: true }),
+        socketPath: str({ nonEmpty: true }),
+        serverPublicKeyFile: str({ nonEmpty: true }),
+        allowPublicKeyRetrieval: bool(),
         connections: int({ min: 1 })
       }, { required: true }),
       initialSettings: any(),
@@ -692,6 +749,10 @@ function check(value, spec, where, report) {
     case 'arr':
       if (!Array.isArray(value)) {
         report.error(where, `must be a list, not ${describe(value, where)}`);
+        return;
+      }
+      if (spec.nonEmpty && value.length === 0) {
+        report.error(where, 'must not be empty');
         return;
       }
       value.forEach((item, i) => check(item, spec.of, `${where}[${i}]`, report));
@@ -877,8 +938,13 @@ function checkFile(file, where, report, what) {
   return true;
 }
 
-const SOURCE_TYPES = ['internal', 'ucum', 'loinc', 'rxnorm', 'ndc', 'unii', 'snomed', 'cpt', 'omop', 'icd11',
-  'snomed-v2', 'loinc-v2', 'rxnorm-v2', 'npm', 'npm/cs', 'url', 'url/cs', 'ocl', 'folder', 'file'];
+// source types that are gone, and what to use instead
+const RETIRED_SOURCE_TYPES = {
+  rxnorm: 'is no longer a source type: RxNorm is served from a sqlite-v2 file - import the release with tx-import rxnorm-v2, and load it with rxnorm-v2:<file> (tx/importers/readme.md)'
+};
+const SOURCE_TYPES = ['internal', 'ucum', 'loinc', 'ndc', 'unii', 'snomed', 'cpt', 'omop', 'icd11',
+  'sqlite-v2', 'snomed-v2', 'loinc-v2', 'rxnorm-v2', 'ndc-v2', 'unii-v2', 'cpt-v2',
+  'npm', 'npm/cs', 'url', 'url/cs', 'ocl', 'folder', 'file'];
 
 /**
  * The tx library yml: it parses, has a base url, and its sources are type[!]:details[=prefix]
@@ -919,6 +985,10 @@ function checkLibrary(file, where, report) {
     }
     const type = source.substring(0, colon).replace(/!$/, '');
     let details = source.substring(colon + 1);
+    if (RETIRED_SOURCE_TYPES[type]) {
+      report.error(here, `'${type}' ${RETIRED_SOURCE_TYPES[type]}`);
+      continue;
+    }
     if (!SOURCE_TYPES.includes(type)) {
       report.error(here, `'${type}' is not a source type (${SOURCE_TYPES.join(', ')})`);
       continue;
@@ -1021,11 +1091,11 @@ function checkEnvironment(report) {
   if (m && major < Number(m[1])) {
     report.error('environment', `Node.js ${process.version} is too old: FHIRsmith needs ${want}`);
   }
-  for (const mod of ['better-sqlite3', 'sqlite3']) {
+  for (const [mod, file] of [['node:sqlite', '../sql/sqlite'], ['bcrypt', 'bcrypt']]) {
     try {
-      require(mod);
+      require(file);
     } catch (error) {
-      report.error('environment', `the native module ${mod} doesn't load (${error.code || error.message}): run npm install (or npm rebuild) with this Node.js`);
+      report.error('environment', `required module ${mod} doesn't load (${error.code || error.message}): check your Node.js version or reinstall dependencies`);
     }
   }
   try {
@@ -1114,6 +1184,10 @@ function checkParsedConfig(config, options = {}) {
       }
     }
     report.note('modules', enabled.length ? `enabled: ${enabled.join(', ')}` : 'none enabled');
+    if (enabled.includes('tx') && !(config.server && typeof config.server.administratorEmail === 'string' && config.server.administratorEmail)) {
+      report.error('server.administratorEmail', 'is needed to run the tx module: the address of the server\'s administrator, whom a client ' +
+        'refused for sending a code system the server supports itself is told to ask');
+    }
   }
   if (isObject(config.dailyReport) && config.dailyReport.enabled && !isObject(config.email)) {
     report.warn('dailyReport', 'is enabled, but there is no "email" block: nothing will be sent');

@@ -140,13 +140,13 @@ master loads the library it rebuilds them in a temporary sibling folder and rena
 place, so a running worker never finds one half built; a worker reads the new one when it next
 starts. Only the master removes the folders of sources no longer loaded.
 
-**The VSAC, LOINC and RxNorm databases are the master's too.** The master sets them up as it
-loads: the VSAC schema and content hashes, LOINC's journal mode, and the LOINC and RxNorm
-indexes. A worker opens them read-only and writes nothing, so they can be on read-only storage
-for the workers. The NDC, UNII, CPT and OMOP databases need no setup, and a worker opens them
-read-only as well. A worker started before the master uses LOINC and RxNorm as they are
-(without an index the master hasn't made yet, lookups are slower), and has no VSAC value sets
-until the master has made and migrated that database.
+**The VSAC and LOINC databases are the master's too.** The master sets them up as it
+loads: the VSAC schema and content hashes, LOINC's journal mode and indexes. A worker opens
+them read-only and writes nothing, so they can be on read-only storage for the workers. The
+NDC, UNII, CPT and OMOP databases need no setup, and a worker opens them read-only as well.
+A worker started before the master uses LOINC as it is (without an index the master hasn't made
+yet, lookups are slower), and has no VSAC value sets until the master has made and migrated that
+database.
 
 **Nothing else is shared.** The workers run no module but tx, so they never read what the
 package crawler, the XIG download or the registry crawl write.
@@ -462,8 +462,10 @@ same way it passes on the workers' request counts, and the master keeps it in `s
 * for each process that exited or was recycled: how many times and how (the exit code or
   signal, or why it was recycled), how long it was unavailable in all (from its exit, or the
   start of its recycle, until it was ready again), and the requests that were lost to it (504:
-  no response in `upstreamTimeoutSeconds`; 502: it didn't answer; a cache-id that came while
-  it was restarting);
+  no response in `upstreamTimeoutSeconds`; 502: it didn't answer, by how the request failed -
+  `ECONNRESET`, `EPIPE`... - each in the launcher's log as well, up to 10 a minute; a cache-id that came while it was restarting), and the requests
+  whose client went before it began its answer (not the process's failure: the launcher
+  abandons the request, and answers nothing);
 * the requests the launcher refused itself (503: no process free in `queueSeconds`, no process
   ready, or stopping), and the connections it closed because the client took none of a
   response in `writeTimeoutSeconds`.

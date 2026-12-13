@@ -1,6 +1,6 @@
 const path = require('path');
 const fs = require('fs');
-const sqlite3 = require('sqlite3').verbose();
+const { SqliteDatabase } = require('../../library/sql/node-sqlite');
 const { Languages } = require('../../library/i18n/languages');
 const { UniiServicesFactory, UniiConcept } = require('../../tx/cs/cs-unii');
 const { UniiDataMigrator } = require('../../tx/importers/import-unii.module');
@@ -26,21 +26,13 @@ describe('UniiDataMigrator', () => {
     await new UniiDataMigrator().migrate(sourceFile, destFile, '20250702', false);
 
     expect(fs.existsSync(destFile)).toBe(true);
-    const db = new sqlite3.Database(destFile);
+    const db = new SqliteDatabase(destFile, { readOnly: true });
 
     try {
-      const count = await new Promise((resolve, reject) => {
-        db.get('SELECT COUNT(*) as count FROM Unii', (err, row) => {
-          if (err) reject(err);
-          else resolve(row.count);
-        });
-      });
-
-      expect(count).toBeGreaterThan(0);
+      const row = db.get('SELECT COUNT(*) as count FROM Unii');
+      expect(row.count).toBeGreaterThan(0);
     } finally {
-      await new Promise((resolve) => {
-        db.close(() => resolve());
-      });
+      db.close();
     }
   }, 3000000);
 
@@ -73,8 +65,17 @@ describe('UniiServices', () => {
       expect(provider.description()).toBe('UNII Codes');
     });
 
-    test('should return -1 for total count (database-driven)', () => {
-      expect(provider.totalCount()).toBe(-1);
+    test('should count the codes in the database (#487)', async () => {
+      const db = new SqliteDatabase('./data/unii-testing.db', { readOnly: true });
+      let expected;
+      try {
+        expected = db.get('SELECT COUNT(*) as count FROM Unii').count;
+      } finally {
+        db.close();
+      }
+      expect(expected).toBeGreaterThan(0);
+      expect(await provider.totalCount()).toBe(expected);
+      expect(await provider.countAllCodes(false)).toBe(expected);
     });
 
     test('should not have parents', () => {
@@ -221,21 +222,38 @@ describe('UniiServices', () => {
   });
 
   describe('Iterator Functionality', () => {
-    test('should return basic iterator info', async () => {
+    test('should walk all the codes (#487)', async () => {
+      const total = await provider.totalCount();
       const iterator = await provider.iterator(null);
-      expect(iterator).toBeNull();
+      expect(iterator.total).toBe(total);
+      const codes = new Set();
+      let c = await provider.nextContext(iterator);
+      while (c) {
+        expect(c).toBeInstanceOf(UniiConcept);
+        codes.add(c.code);
+        c = await provider.nextContext(iterator);
+      }
+      expect(codes.size).toBe(total);
+      expect(await provider.nextContext(iterator)).toBeNull();
     });
 
-    test('should return null iterator for specific concept', async () => {
+    test('should give the walked concepts the same descriptions as locate', async () => {
+      const located = (await provider.locate('2T8Q726O95')).context;
+      const iterator = await provider.iterator(null);
+      let c = await provider.nextContext(iterator);
+      while (c && c.code !== '2T8Q726O95') {
+        c = await provider.nextContext(iterator);
+      }
+      expect(c).not.toBeNull();
+      expect(c.display).toBe(located.display);
+      expect(c.others).toEqual(located.others);
+    });
+
+    test('should return an empty iterator for a specific concept (no children)', async () => {
       const result = await provider.locate('2T8Q726O95');
       const iterator = await provider.iterator(result.context);
-      expect(iterator).toBeNull();
-    });
-
-    test('should throw error on nextContext', async () => {
-      const iterator = await provider.iterator(null);
-      const next = await  provider.nextContext(iterator);
-      expect(next).toBeNull();
+      expect(iterator.total).toBe(0);
+      expect(await provider.nextContext(iterator)).toBeNull();
     });
   });
 

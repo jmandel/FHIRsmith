@@ -13,7 +13,9 @@
 //                   every other refset's members, on concepts or on descriptions
 // What the cache does not carry (inactive refset members, map refsets, concrete values before v19,
 // ...) is not in the file either. Dates: 'auto' adds a day to caches built east of UTC (upstream
-// b082f98); known defects of older cache vintages stop the import unless forced.
+// b082f98); known defects of older cache vintages stop the import unless forced. The license the
+// edition is distributed under goes in meta provenance.license: -k, --license if given, else the
+// cache's (format 21 on); the command refuses to import without one.
 
 const path = require('path');
 const { addCommonOptions, resolveCommonOptions, importAction } = require('./sqlite-v2/cli-options');
@@ -23,7 +25,7 @@ const {
   SnomedReferenceSetMembers, SnomedReferenceSetIndex,
 } = require('../sct/structures');
 const { SnomedFileReader, SNOMED_CACHE_VERSION } = require('../sct/structures');
-const { isoDate, displayRefsetsFor, checkDisplayRefsets, concrete, SnomedSink, SCT } = require('./sct-v2-common');
+const { isoDate, displayRefsetsFor, checkDisplayRefsets, concrete, SnomedSink, SCT, readLicenseFile } = require('./sct-v2-common');
 const { editionName } = require('../sct/editions');
 
 const LANGUAGE_TYPE_REFSET = '900000000000506000';
@@ -120,7 +122,10 @@ function sctDate(days) {
   return new Date(PASCAL_EPOCH + days * DAY).toISOString().slice(0, 10).replace(/-/g, '');
 }
 
-/** @param {object} cfg { source (.cache), dest, overwrite, dateShift ('auto' | days), force, log, normalForms } */
+/**
+ * @param {object} cfg { source (.cache), dest, overwrite, dateShift ('auto' | days), force, log, normalForms,
+ *   license (text: replaces the cache's), requireLicense (refuse when neither cfg.license nor the cache has one) }
+ */
 async function importSnomedV2FromCache(cfg) {
   const log = cfg.log || console.log;
   const t0 = Date.now();
@@ -201,6 +206,10 @@ async function importSnomedV2FromCache(cfg) {
       counts: { concepts: nC, descriptions: nD, relationships: nR, refsets: refsets.length } };
     if (fatal.length && !cfg.force) throw new Error(`${path.basename(cfg.source)}: defective cache (${fatal.join('; ')}); use --force to import anyway`);
   }
+  const license = cfg.license || (d.license && d.license.length ? d.license.toString('utf8') : null);
+  if (!license && cfg.requireLicense) {
+    throw new Error(`${path.basename(cfg.source)}: the cache (format ${d.cacheVersion}) carries no license; give the license the edition is distributed under with -k, --license <file>`);
+  }
 
   const displayRefsets = displayRefsetsFor(edition).filter((c) => known(c) !== undefined);
   const defByte = cacheDefaultLanguage(d);
@@ -212,154 +221,160 @@ async function importSnomedV2FromCache(cfg) {
       // the cache's default-language slot (cacheDefaultLanguage; en-US for English)
       defaultLanguage: defByte !== 1 && LANGUAGE[defByte] ? LANGUAGE[defByte] : 'en-US' },
     // the description flag `preferred` = Preferred in the first display refset
-    displayRefsets, preferredRefset: displayRefsets[0], normalForms: cfg.normalForms,
+    displayRefsets, preferredRefset: displayRefsets[0], normalForms: cfg.normalForms, license,
   });
-  sink.b.addSource(cfg.source);
-  sink.b.setMeta('provenance.sourceFormat', `fhirsmith-cache-v${d.cacheVersion}`);
-  const stats = { cacheVersion: d.cacheVersion, dateShiftDays: shift, cacheWarnings: warnings, conceptsWithoutModule: 0, unknownFieldValues: 0, refsetsWithoutConcept: 0, otherRefsetRowsSkipped: 0, languageRefsets: [] };
+  try {
+    sink.b.addSource(cfg.source);
+    sink.b.setMeta('provenance.sourceFormat', `fhirsmith-cache-v${d.cacheVersion}`);
+    const stats = { cacheVersion: d.cacheVersion, dateShiftDays: shift, cacheWarnings: warnings, conceptsWithoutModule: 0, unknownFieldValues: 0, refsetsWithoutConcept: 0, otherRefsetRowsSkipped: 0, languageRefsets: [] };
 
-  await sink.stage('decode concepts', async () => {
-    for (let k = 0; k < nC; k++) {
-      const flags = cbuf.readUInt8(k * C + 8);
-      const i = sink.concept(code[k], (flags & SnomedConceptList.MASK_CONCEPT_STATUS) === 0);
-      if (i !== k) throw new Error(`duplicate concept ${code[k]} in cache`);
-    }
-    const prim = known(PRIMITIVE), defd = known(DEFINED);
-    for (let k = 0; k < nC; k++) {
-      const o = k * C;
-      const mod = cbuf.readUInt32LE(o + 36);
-      if (!mod) stats.conceptsWithoutModule++;
-      const ds = (cbuf.readUInt8(o + 8) & SnomedConceptList.MASK_CONCEPT_PRIMITIVE) ? prim : defd;
-      const t = date(cbuf.readUInt16LE(o + 34));
-      sink.conceptMeta(k, mod ? ord(mod) : undefined, ds, t ? isoDate(t) : null);
-    }
-    return nC;
-  });
-
-  const langRoot = known(LANGUAGE_TYPE_REFSET);
-  const isLanguageRefset = (k) => {
-    const seen = new Set();
-    const stack = [k];
-    while (stack.length) {
-      const x = stack.pop();
-      if (x === langRoot) return true;
-      if (seen.has(x)) continue;
-      seen.add(x);
-      for (const p of getRefs(cbuf.readUInt32LE(x * C + 9))) stack.push(ord(p));
-    }
-    return false;
-  };
-
-  // a member's extra field values as RF2 text (component ids as SCTIDs)
-  const fieldValues = (valuesRef) => {
-    const v = getRefs(valuesRef);
-    const out = [];
-    for (let j = 0; j + 1 < v.length; j += 2) {
-      const val = v[j], type = v[j + 1];
-      switch (type) {
-        case 1: out.push(val > 0 && val % C === 0 && val < cbuf.length ? code[val / C] : (stats.unknownFieldValues++, '')); break;
-        case 2: out.push(dbuf.readBigUInt64LE(val + 5).toString()); break;
-        case 4: out.push(String(val | 0)); break;
-        case 5: out.push(strings.getEntry(val)); break;
-        default: stats.unknownFieldValues++; out.push('');
+    await sink.stage('decode concepts', async () => {
+      for (let k = 0; k < nC; k++) {
+        const flags = cbuf.readUInt8(k * C + 8);
+        const i = sink.concept(code[k], (flags & SnomedConceptList.MASK_CONCEPT_STATUS) === 0);
+        if (i !== k) throw new Error(`duplicate concept ${code[k]} in cache`);
       }
-    }
-    return out;
-  };
-
-  const langs = new Set();
-  await sink.stage('decode language refsets', async () => {
-    let n = 0;
-    for (const e of refsets) {
-      const r = e.definition / C;
-      const members = rsMembers.getMembers(e.membersByRef) || [];
-      if (!members.some((x) => x.kind === 1) || !isLanguageRefset(r)) continue;
-      stats.languageRefsets.push(code[r]);
-      langs.add(code[r]);
-      for (const x of members) {
-        if (x.kind !== 1) continue;
-        const acc = getRefs(x.values);
-        if (acc.length < 2 || acc[1] !== 1) continue;
-        sink.languageMember(descId(x.ref / D), code[r], code[acc[0] / C]);
-        n++;
+      const prim = known(PRIMITIVE), defd = known(DEFINED);
+      for (let k = 0; k < nC; k++) {
+        const o = k * C;
+        const mod = cbuf.readUInt32LE(o + 36);
+        if (!mod) stats.conceptsWithoutModule++;
+        const ds = (cbuf.readUInt8(o + 8) & SnomedConceptList.MASK_CONCEPT_PRIMITIVE) ? prim : defd;
+        const t = date(cbuf.readUInt16LE(o + 34));
+        sink.conceptMeta(k, mod ? ord(mod) : undefined, ds, t ? isoDate(t) : null);
       }
-    }
-    return n;
-  });
+      return nC;
+    });
 
-  await sink.stage('decode descriptions', async () => {
-    for (let k = 0; k < nD; k++) {
-      const o = k * D;
-      const id = descId(k);
-      sink.description({ key: id, id, concept: ord(dbuf.readUInt32LE(o + 13)), language: LANGUAGE[dbuf.readUInt8(o + 31)] || 'en',
-        type: code[ord(dbuf.readUInt32LE(o + 21))], term: strings.getEntry(dbuf.readUInt32LE(o)), active: dbuf.readUInt8(o + 4) !== 0 });
-    }
-    sink.descriptionsDone();
-    return nD;
-  });
+    const langRoot = known(LANGUAGE_TYPE_REFSET);
+    const isLanguageRefset = (k) => {
+      const seen = new Set();
+      const stack = [k];
+      while (stack.length) {
+        const x = stack.pop();
+        if (x === langRoot) return true;
+        if (seen.has(x)) continue;
+        seen.add(x);
+        for (const p of getRefs(cbuf.readUInt32LE(x * C + 9))) stack.push(ord(p));
+      }
+      return false;
+    };
 
-  // concrete-value attribute types (of known concepts), with the literal type of each type's first value
-  const concreteTypes = new Map();
-  for (const [src, type, , raw] of d.concreteValues || []) {
-    if (known(String(src)) !== undefined && !concreteTypes.has(String(type))) concreteTypes.set(String(type), concrete(String(raw)).fhirType);
-  }
-  sink.setConcreteTypes(concreteTypes);
-  await sink.stage('decode relationships', async () => {
-    for (let k = 0; k < nR; k++) {
-      const o = k * R;
-      sink.relationship(ord(rbuf.readUInt32LE(o)), ord(rbuf.readUInt32LE(o + 4)), code[ord(rbuf.readUInt32LE(o + 8))],
-        rbuf.readInt32LE(o + 28) || 0, rbuf.readUInt8(o + 26) !== 0);
-    }
-    return nR;
-  });
-  await sink.stage('decode concrete values', async () => {
-    let n = 0;
-    for (const [src, type, group, raw] of d.concreteValues || []) {
-      sink.concreteValue(known(String(src)), String(type), Number(group) || 0, String(raw));
-      n++;
-    }
-    sink.concreteDone();
-    return n;
-  });
+    // a member's extra field values as RF2 text (component ids as SCTIDs)
+    const fieldValues = (valuesRef) => {
+      const v = getRefs(valuesRef);
+      const out = [];
+      for (let j = 0; j + 1 < v.length; j += 2) {
+        const val = v[j], type = v[j + 1];
+        switch (type) {
+          case 1: out.push(val > 0 && val % C === 0 && val < cbuf.length ? code[val / C] : (stats.unknownFieldValues++, '')); break;
+          case 2: out.push(dbuf.readBigUInt64LE(val + 5).toString()); break;
+          case 4: out.push(String(val | 0)); break;
+          case 5: out.push(strings.getEntry(val)); break;
+          default: stats.unknownFieldValues++; out.push('');
+        }
+      }
+      return out;
+    };
 
-  await sink.stage('decode identifiers', async () => {
-    for (const [scheme, , id, concept] of d.identifiers || []) sink.identifier(String(scheme), String(id), String(concept));
-    return (d.identifiers || []).length;
-  });
-
-  await sink.stage('decode refsets', async () => {
-    let n = 0;
-    for (const e of refsets) {
-      const r = e.definition / C;
-      let rname = '';
-      try { rname = strings.getEntry(e.name) || ''; } catch (err) { rname = ''; }
-      if (code[r] === '900000000000534007' || rname.startsWith('ModuleDependency')) {
-        for (const x of rsMembers.getMembers(e.membersByRef) || []) {
-          if (x.kind !== 0 || x.module == null) continue;
-          const f = fieldValues(x.values);
-          sink.moduleDependency([code[ord(x.module)], code[ord(x.ref)], f[0] || null, f[1] || null]);
+    const langs = new Set();
+    await sink.stage('decode language refsets', async () => {
+      let n = 0;
+      for (const e of refsets) {
+        const r = e.definition / C;
+        const members = rsMembers.getMembers(e.membersByRef) || [];
+        if (!members.some((x) => x.kind === 1) || !isLanguageRefset(r)) continue;
+        stats.languageRefsets.push(code[r]);
+        langs.add(code[r]);
+        for (const x of members) {
+          if (x.kind !== 1) continue;
+          const acc = getRefs(x.values);
+          if (acc.length < 2 || acc[1] !== 1) continue;
+          sink.languageMember(descId(x.ref / D), code[r], code[acc[0] / C]);
           n++;
         }
-        continue;
       }
-      if (langs.has(code[r])) continue;
-      if (r === 0) { stats.refsetsWithoutConcept++; continue; }
-      const types = getRefs(e.fieldTypes).map((t) => String.fromCharCode(t));
-      const names = getRefs(e.fieldNames).map((s) => strings.getEntry(s));
-      const def = { names: names.length === types.length ? names : types.map((t, j) => `field${j + 1}`), types };
-      for (const x of rsMembers.getMembers(e.membersByRef) || []) {
-        if (x.kind !== 0 && x.kind !== 1) { stats.otherRefsetRowsSkipped++; continue; }
-        const ref = x.kind === 0 ? code[ord(x.ref)] : descId(x.ref / D);
-        const meta = { time: x.date != null ? date(x.date) : null, module: x.module != null ? code[ord(x.module)] : null };
-        sink.refsetMember(code[r], ref, def, types.length ? fieldValues(x.values) : null, meta, x.kind === 1);
+      return n;
+    });
+
+    await sink.stage('decode descriptions', async () => {
+      for (let k = 0; k < nD; k++) {
+        const o = k * D;
+        const id = descId(k);
+        sink.description({ key: id, id, concept: ord(dbuf.readUInt32LE(o + 13)), language: LANGUAGE[dbuf.readUInt8(o + 31)] || 'en',
+          type: code[ord(dbuf.readUInt32LE(o + 21))], term: strings.getEntry(dbuf.readUInt32LE(o)), active: dbuf.readUInt8(o + 4) !== 0 });
+      }
+      sink.descriptionsDone();
+      return nD;
+    });
+
+    // concrete-value attribute types (of known concepts), with the literal type of each type's first value
+    const concreteTypes = new Map();
+    for (const [src, type, , raw] of d.concreteValues || []) {
+      if (known(String(src)) !== undefined && !concreteTypes.has(String(type))) concreteTypes.set(String(type), concrete(String(raw)).fhirType);
+    }
+    sink.setConcreteTypes(concreteTypes);
+    await sink.stage('decode relationships', async () => {
+      for (let k = 0; k < nR; k++) {
+        const o = k * R;
+        sink.relationship(ord(rbuf.readUInt32LE(o)), ord(rbuf.readUInt32LE(o + 4)), code[ord(rbuf.readUInt32LE(o + 8))],
+          rbuf.readInt32LE(o + 28) || 0, rbuf.readUInt8(o + 26) !== 0);
+      }
+      return nR;
+    });
+    await sink.stage('decode concrete values', async () => {
+      let n = 0;
+      for (const [src, type, group, raw] of d.concreteValues || []) {
+        sink.concreteValue(known(String(src)), String(type), Number(group) || 0, String(raw));
         n++;
       }
-    }
-    return n;
-  });
+      sink.concreteDone();
+      return n;
+    });
 
-  log(`default language: slot ${d.defaultLanguage} -> ${LANGUAGE[defByte] || 'en'}`);
-  return sink.finish(stats);
+    await sink.stage('decode identifiers', async () => {
+      for (const [scheme, , id, concept] of d.identifiers || []) sink.identifier(String(scheme), String(id), String(concept));
+      return (d.identifiers || []).length;
+    });
+
+    await sink.stage('decode refsets', async () => {
+      let n = 0;
+      for (const e of refsets) {
+        const r = e.definition / C;
+        let rname = '';
+        try { rname = strings.getEntry(e.name) || ''; } catch (err) { rname = ''; }
+        if (code[r] === '900000000000534007' || rname.startsWith('ModuleDependency')) {
+          for (const x of rsMembers.getMembers(e.membersByRef) || []) {
+            if (x.kind !== 0 || x.module == null) continue;
+            const f = fieldValues(x.values);
+            sink.moduleDependency([code[ord(x.module)], code[ord(x.ref)], f[0] || null, f[1] || null]);
+            n++;
+          }
+          continue;
+        }
+        if (langs.has(code[r])) continue;
+        if (r === 0) { stats.refsetsWithoutConcept++; continue; }
+        const types = getRefs(e.fieldTypes).map((t) => String.fromCharCode(t));
+        const names = getRefs(e.fieldNames).map((s) => strings.getEntry(s));
+        const def = { names: names.length === types.length ? names : types.map((t, j) => `field${j + 1}`), types };
+        for (const x of rsMembers.getMembers(e.membersByRef) || []) {
+          if (x.kind !== 0 && x.kind !== 1) { stats.otherRefsetRowsSkipped++; continue; }
+          const ref = x.kind === 0 ? code[ord(x.ref)] : descId(x.ref / D);
+          const meta = { time: x.date != null ? date(x.date) : null, module: x.module != null ? code[ord(x.module)] : null };
+          sink.refsetMember(code[r], ref, def, types.length ? fieldValues(x.values) : null, meta, x.kind === 1);
+          n++;
+        }
+      }
+      return n;
+    });
+
+    log(`default language: slot ${d.defaultLanguage} -> ${LANGUAGE[defByte] || 'en'}`);
+    return sink.finish(stats);
+  } catch (e) {
+    // the stage and build files go; an existing destination is left as it was
+    sink.abort();
+    throw e;
+  }
 }
 
 class SnomedV2FromCacheModule extends BaseTerminologyModule {
@@ -373,10 +388,12 @@ class SnomedV2FromCacheModule extends BaseTerminologyModule {
       .requiredOption('-s, --source <file>', 'the .cache file')
       .requiredOption('-d, --dest <file>', 'destination .db')
       .option('--date-shift <days|auto>', 'days to add to every cache date (auto: fix caches built east of UTC)', 'auto')
-      .option('--force', 'import a cache with known defects (see the warnings)'))
+      .option('--force', 'import a cache with known defects (see the warnings)')
+      .option('-k, --license <file>', 'the license the edition is distributed under (a text file), carried in the terminology file; required when the cache carries none (before format 21), replaces the cache\'s otherwise'))
       .action(importAction(this, async (o) => {
+        const license = o.license ? readLicenseFile(o.license) : null;
         const c = await resolveCommonOptions(o);
-        const s = await importSnomedV2FromCache({ source: o.source, dest: o.dest, overwrite: c.overwrite,
+        const s = await importSnomedV2FromCache({ source: o.source, dest: o.dest, overwrite: c.overwrite, license, requireLicense: true,
           dateShift: o.dateShift, force: !!o.force, log: (msg) => this.logInfo(msg) });
         this.logSuccess(`${s.concepts.toLocaleString()} concepts -> ${o.dest}`);
       }));

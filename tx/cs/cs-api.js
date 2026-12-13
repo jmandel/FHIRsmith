@@ -28,6 +28,30 @@ class FilterExecutionContext {
   }
 }
 
+// include filters that select by concept: one that names a code the code system doesn't have is
+// reported by the workers (expand.js ValueSetExpander.#filterNamesUnknownCode, validate.js
+// filterNamesUnknownCode)
+const UNKNOWN_CONCEPT_FILTER_PROPS = new Set(['concept', 'code']);
+const UNKNOWN_CONCEPT_FILTER_OPS = new Set(['=', 'is-a', 'is-not-a', 'descendent-of', 'child-of', 'descendent-leaf', 'generalizes', 'in']);
+
+/**
+ * The codes an include filter that selects by concept names: its value, or for `in`, each code
+ * of its comma separated list. [] for any other filter. This is the default of
+ * CodeSystemProvider.filterConceptCodes; a provider whose other filter properties take codes
+ * as values (SNOMED CT: moduleId, attributes) says more
+ * @param {Object} fc - the filter (property, op, value)
+ * @returns {string[]}
+ */
+function filterConceptCodes(fc) {
+  if (!fc || !fc.value || !UNKNOWN_CONCEPT_FILTER_PROPS.has(fc.property) || !UNKNOWN_CONCEPT_FILTER_OPS.has(fc.op)) {
+    return [];
+  }
+  if (fc.op === 'in') {
+    return String(fc.value).split(',').map(c => c.trim()).filter(c => c.length > 0);
+  }
+  return [fc.value];
+}
+
 class CodeSystemProvider {
 
   /**
@@ -98,8 +122,9 @@ class CodeSystemProvider {
       if (!(supplement instanceof CodeSystem)) {
         throw new Error(`Supplement ${index} must be a CodeSystem instance, got ${typeof supplement}`);
       }
-      // a supplement changes what the code system says, so one with a modifier extension the
-      // server doesn't understand can't be used (whatever provider it supplements)
+      // a supplement changes what the code system says, so one with implicit rules or a modifier
+      // extension the server doesn't understand can't be used (whatever provider it supplements)
+      Extensions.checkNoImplicitRules(supplement, 'CODESYSTEM_IMPLICIT_RULES_UNKNOWN', 'code system', supplement.vurl);
       Extensions.checkNoModifiersAnywhere(supplement, 'CODESYSTEM_MODIFIER_EXTENSION_UNKNOWN', 'code system', supplement.vurl);
     });
   }
@@ -485,9 +510,24 @@ class CodeSystemProvider {
   hasParents() { return false; }
 
   /**
+   * @returns {string|null} what the code system's hierarchy means (CodeSystem.hierarchyMeaning: is-a,
+   *   part-of, grouped-by, classified-with), if it says; null means is-a
+   */
+  hierarchyMeaning() { return null; }
+
+  /**
    * @returns {string} true if the code system nominates an enumeration to use in place of iterating (UCUM)
    */
   specialEnumeration() { return null; }
+
+  /**
+   * Whether the code system's displays are only advisory (UCUM): they don't have the standing of
+   * other code systems' displays. A display that doesn't match one is only a hint (information),
+   * not a warning or error, and when a value set gives its own display for a code, the code
+   * system's display isn't returned alongside it in an expansion as the correct one
+   * @returns {boolean}
+   */
+  displaysAreOnlyAdvisory() { return false; }
 
   /**
    * @param {string} url the supplement of interest
@@ -980,6 +1020,25 @@ class CodeSystemProvider {
   async doesFilter(prop, op, value) { return false; }
 
   /**
+   * The codes of this code system that an include filter names: the workers check each is there
+   * before the filter is used (expand.js #filterNamesUnknownCode, validate.js
+   * filterNamesUnknownCode), and an unknown one is reported as errorsForInvalidCodes says.
+   *
+   * The default is a filter that selects by concept (`concept` or `code`, with `=`, `is-a`,
+   * `is-not-a`, `descendent-of`, `child-of`, `descendent-leaf`, `generalizes`, `in`): its value,
+   * or for `in`, each code of its list. A provider with other filter properties whose values are
+   * codes adds them (SNOMED CT: moduleId and attributes)
+   *
+   * @param {String} prop
+   * @param {ValueSetFilterOperator} op
+   * @param {String} value
+   * @returns {String[]} the codes ([] for a filter that names none)
+   */
+  filterConceptCodes(prop, op, value) {
+    return filterConceptCodes({ property: prop, op, value });
+  }
+
+  /**
    * gets a single context in which filters will be evaluated. The server doesn't doesn't make use of this context;
    * it's only use is to be passed back to the CodeSystem provider so it can make use of it to organise the filter process
    *
@@ -1216,9 +1275,9 @@ class CodeSystemProvider {
    * register the concept maps that are implicitly defined as part of the code system
    *
    * @param {ConceptMap[]} conceptMaps
-   *
+   * @returns {Promise<void>}
    */
-  registerConceptMaps(list) {}
+  async registerConceptMaps(list) {}
 
 
   /**
@@ -1551,5 +1610,8 @@ module.exports = {
   CodeSystemProvider,
   CodeSystemContentMode,
   CodeSystemFactoryProvider,
-  cannotDetermineSubsumption
+  cannotDetermineSubsumption,
+  filterConceptCodes,
+  UNKNOWN_CONCEPT_FILTER_PROPS,
+  UNKNOWN_CONCEPT_FILTER_OPS
 };

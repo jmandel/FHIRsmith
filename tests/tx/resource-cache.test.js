@@ -624,7 +624,11 @@ describe.each(STORES)('ResourceCache ($name store)', (store) => {
 
   // #356's rule for a request too big on its own, in the shared store whichever merges first
   // (#356's own test, in 'limits', covers both stores once #356 is in)
-  (store.name === 'sqlite' ? describe : describe.skip)('a request too big for any cache', () => {
+  describe('a request too big for any cache', () => {
+    if (store.name !== 'sqlite') {
+      test.skip('only for the sqlite store', () => {});
+      return;
+    }
     test('is refused (422 too-costly), and the cache is kept', () => {
       cache.setLimits(10, 100);
       cache.add('c1', [sized(CS('http://a', '1'), 4)]);
@@ -714,7 +718,11 @@ describe.each(STORES)('ResourceCache ($name store)', (store) => {
   // A cap on the total size of what the cache holds: when a write takes it over, whole
   // caches are dropped, least recently used first, and remembered as `evicted`.
   // only the shared store has a cap: the memory store is as it was
-  (store.name === 'sqlite' ? describe : describe.skip)('size cap (maxBytes)', () => {
+  describe('size cap (maxBytes)', () => {
+    if (store.name !== 'sqlite') {
+      test.skip('only for the sqlite store', () => {});
+      return;
+    }
     const big = (url, n) => ({ ...CS(url, '1'), description: 'x'.repeat(n) });
 
     test('drops the least recently used caches, never the one being written', () => {
@@ -937,31 +945,31 @@ describe('SqliteResourceCache', () => {
       ec.forceCaching = true;
       const vs = { resourceType: 'ValueSet', compose: { include: [{ system: 'http://x/a' }] } };
       const resources = c.get('c1');
-      const oldKey = ec.computeKey(vs, null, resources);
+      // the expansion is kept by what it used of the client's resources (ExpansionCache.getScoped)
+      const baseKey = ec.computeKey(vs, null, []);
       // Run the real cache lookup/compute/store path, with the replacement between
-      // computeKey and the first use of the lazy resource's JSON.
-      const worker = {
+      // the lookup and the first use of the lazy resource's JSON.
+      const worker = Object.assign(Object.create(ExpandWorker.prototype), {
         deadCheck() {}, log: { debug() {} }, opContext: { expansionCache: ec },
         additionalResources: resources,
         async performExpansion() {
           c[method]('c1', [replacement]);
           return { expansion: { contains: this.additionalResources[0].jsonObj.concept } };
         }
-      };
+      });
       await expect(ExpandWorker.prototype.doExpand.call(worker, vs, null))
         .rejects.toMatchObject({ statusCode: 409, cause: 'conflict', msgId: 'CACHE_ID_CHANGED_DURING_REQUEST', issueCode: 'cannot-determine',
           message: expect.stringMatching(/^The cache 'c1' changed while this request was using it: another request replaced .*http:\/\/x\/a/) });
-      expect(ec.get(oldKey)).toBeNull();
+      expect(ec.getScoped(baseKey, resources)).toBeNull();
+      expect(ec.cache.size).toBe(0);
       expect(resources[0].expansionKeyHash()).toBe(original.expansionKeyHash());
 
-      // Retrying from a fresh index succeeds and caches only under the new key.
+      // Retrying from a fresh index succeeds and is kept for the new resources only.
       worker.additionalResources = c.get('c1');
-      const newKey = ec.computeKey(vs, null, worker.additionalResources);
-      expect(newKey).not.toBe(oldKey);
       const result = await ExpandWorker.prototype.doExpand.call(worker, vs, null);
       expect(result.expansion.contains).toEqual([{ code: 'b' }]);
-      expect(ec.get(newKey)).toEqual(result);
-      expect(ec.get(oldKey)).toBeNull();
+      expect(ec.getScoped(baseKey, c.get('c1'))).toEqual(result);
+      expect(ec.getScoped(baseKey, [original])).toBeNull();
     });
 
     test('a loaded resource keeps its snapshot, and an unchanged lazy resource still loads after a write', () => {

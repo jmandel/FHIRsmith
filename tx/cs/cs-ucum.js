@@ -97,6 +97,11 @@ class UcumCodeSystemProvider extends BaseCSServices {
     return this.commonUnits ? this.commonUnits.url || null : null;
   }
 
+  // UCUM's displays (the unit's analysis) are only advisory: see cs-api
+  displaysAreOnlyAdvisory() {
+    return true;
+  }
+
   hasAnyDisplays(languages) {
     const langs = this._ensureLanguages(languages);
     if (this._hasAnySupplementDisplays(langs)) {
@@ -187,7 +192,10 @@ class UcumCodeSystemProvider extends BaseCSServices {
     // Primary display (analysis)
     const analysis = this.ucumService.analyse(ctxt.code);
     displays.addDesignation(true, 'active', 'en', DesignationUse.DISPLAY, ctxt.code);
-    displays.addDesignation(true, 'active', 'en', DesignationUse.SYNONYM, analysis);
+    // not again when it's the code (the unit 1, say: triage B14)
+    if (analysis && analysis !== ctxt.code) {
+      displays.addDesignation(true, 'active', 'en', DesignationUse.SYNONYM, analysis);
+    }
 
     // Common unit display if available
     if (this.commonUnits) {

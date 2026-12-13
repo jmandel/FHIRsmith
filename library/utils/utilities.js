@@ -295,6 +295,18 @@ class ArrayMatcher {
   }
 }
 
+/**
+ * A string without its trailing slashes. A loop, not /\/+$/: on a long run of slashes followed by
+ * something else, that regex backtracks quadratically (CodeQL js/polynomial-redos).
+ */
+function withoutTrailingSlashes(s) {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 0x2f) {
+    end--;
+  }
+  return end === s.length ? s : s.substring(0, end);
+}
+
 const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
 function formatDateMMDDYYYY(s) {
@@ -304,4 +316,21 @@ function formatDateMMDDYYYY(s) {
   return dd + '-' + months[mm - 1] + ' ' + yyyy;
 }
 
-module.exports = { Utilities, ArrayMatcher, validateParameter, validateOptionalParameter, validateArrayParameter, validateResource, strToBool, getValuePrimitive, getValueDT, getValueName, isAbsoluteUrl, formatDateMMDDYYYY };
+/**
+ * Add all of a list's items to the end of another. push(...items) passes each item as an
+ * argument, and with more than about 120,000 of them throws RangeError (the call stack): use
+ * this where the list can be big (FHIRPath results, rows).
+ * @param {Array} target
+ * @param {Iterable} items - (null or undefined: nothing)
+ * @returns {Array} target
+ */
+function addAll(target, items) {
+  if (items) {
+    for (const item of items) {
+      target.push(item);
+    }
+  }
+  return target;
+}
+
+module.exports = { addAll, Utilities, ArrayMatcher, validateParameter, validateOptionalParameter, validateArrayParameter, validateResource, strToBool, getValuePrimitive, getValueDT, getValueName, isAbsoluteUrl, formatDateMMDDYYYY, withoutTrailingSlashes };

@@ -16,32 +16,11 @@ const { readCache } = require('../../tx/importers/import-sct-v2-cache.module');
 const { importSnomedV2FromCache } = require('../../tx/importers/import-sct-v2-cache.module');
 const { SnomedFileReader } = require('../../tx/sct/structures');
 const { diffFiles } = require('../../tx/importers/sqlite-v2/diff');
+const { mergeSnapshot } = require('../helpers/sqlite-v2-test-helpers');
+const { readLicenseFile, LICENSE_META } = require('../../tx/importers/sct-v2-common');
 
 const SRC = path.resolve(__dirname, '../../tx/data/snomed');
 let dir, report, cacheSummary, olderSummary, olderReport;
-
-function walk(d) {
-  return fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
-}
-
-// The fixture is split by module (INT, TEST1000003, LO1010000); the RF2 v2 importer reads one
-// concept / relationship file, so merge each kind into one Snapshot file first.
-function mergeSnapshot(src, dst) {
-  const groups = new Map();
-  for (const f of walk(src)) {
-    if (!f.endsWith('.txt')) continue;
-    const rel = path.relative(src, f);
-    const key = path.join(path.dirname(rel), path.basename(rel).replace(/_(INT|TEST1000003|LO1010000)_/, '_MERGED_'));
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(f);
-  }
-  for (const [k, files] of groups) {
-    const out = path.join(dst, k);
-    fs.mkdirSync(path.dirname(out), { recursive: true });
-    const lines = files.flatMap((f, i) => fs.readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean).slice(i ? 1 : 0));
-    fs.writeFileSync(out, lines.join('\n') + '\n');
-  }
-}
 
 beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(process.env.SQLITE_V2_TEST_TMP || os.tmpdir(), 'sct-from-cache-'));
@@ -52,7 +31,8 @@ beforeAll(async () => {
     await new SnomedImporter({ source: snap, dest: path.join(dir, 't.cache'), edition: '31000003106', version: '20250909',
       uri: 'http://snomed.info/sct/31000003106/version/20250909', language: 'en-US', license: SCT_LICENSE, verbose: false, overwrite: true }).run();
   } finally { quiet.mockRestore(); }
-  await importSnomedV2({ source: snap, dest: path.join(dir, 'rf2.db'), edition: '31000003106', version: '20250909', overwrite: true, log: () => {} });
+  await importSnomedV2({ source: snap, dest: path.join(dir, 'rf2.db'), edition: '31000003106', version: '20250909',
+    license: readLicenseFile(SCT_LICENSE), overwrite: true, log: () => {} });
   cacheSummary = await importSnomedV2FromCache({ source: path.join(dir, 't.cache'), dest: path.join(dir, 'rev.db'), overwrite: true, log: () => {} });
   report = diffFiles(path.join(dir, 'rf2.db'), path.join(dir, 'rev.db'), { examples: 50 });
   // the same edition in cache format 20 (main's server reads only 21; this importer reads both)
@@ -102,6 +82,30 @@ test('an older cache format (20, which main\'s server no longer reads) gives the
   for (const [kind, x] of Object.entries(olderReport.sets.byKind)) expect([kind, x.differ, x.onlyA, x.onlyB]).toEqual([kind, 0, 0, 0]);
 });
 
+test('the license the edition is distributed under is carried in meta, and not loaded by a reader', async () => {
+  const Database = require('../../library/sql/better-sqlite3');
+  const { openStore } = require('../../tx/sqlite-v2/store');
+  const licenseOf = (f) => {
+    const db = new Database(path.join(dir, f), { readonly: true });
+    try { return db.prepare('SELECT value FROM meta WHERE key = ?').pluck().get(LICENSE_META) ?? null; } finally { db.close(); }
+  };
+  const text = fs.readFileSync(SCT_LICENSE, 'utf8');
+  expect(licenseOf('rf2.db')).toBe(text);
+  expect(licenseOf('rev.db')).toBe(text); // from the cache
+  expect(licenseOf('rev20.db')).toBeNull(); // format 20 has none
+  const store = openStore(path.join(dir, 'rev.db'));
+  try { expect(store.meta.has(LICENSE_META)).toBe(false); } finally { store.close(); }
+  // the command requires one: an older cache needs -k, --license
+  await expect(importSnomedV2FromCache({ source: path.join(dir, 't20.cache'), dest: path.join(dir, 'lic20.db'), overwrite: true,
+    requireLicense: true, log: () => {} })).rejects.toThrow(/carries no license/);
+  expect(fs.existsSync(path.join(dir, 'lic20.db'))).toBe(false);
+  await importSnomedV2FromCache({ source: path.join(dir, 't20.cache'), dest: path.join(dir, 'lic20.db'), overwrite: true,
+    requireLicense: true, license: 'Another license', normalForms: false, log: () => {} });
+  expect(licenseOf('lic20.db')).toBe('Another license');
+  expect(() => readLicenseFile(path.join(dir, 'no-such-license.txt'))).toThrow(/License file not found/);
+  expect(() => readLicenseFile(undefined)).toThrow(/A license file is required/);
+}, 60000);
+
 test('a cache format this importer does not know is refused', async () => {
   const bad = path.join(dir, 'bad.cache');
   fs.writeFileSync(bad, Buffer.concat([Buffer.from([6, 2]), Buffer.from('15'), Buffer.alloc(16)]));
@@ -136,7 +140,7 @@ test('records (refset rows, language refsets included) differ only where a field
 });
 
 test('link order: the cache\'s record order gives the same parents and children order as the RF2 rows', () => {
-  const Database = require('better-sqlite3');
+  const Database = require('../../library/sql/better-sqlite3');
   const order = (file) => {
     const db = new Database(file, { readonly: true });
     try {
@@ -156,7 +160,7 @@ test('link order: the cache\'s record order gives the same parents and children 
 });
 
 describe('the system order (ix_order, tx/sqlite-v2/orders.js)', () => {
-  const Database = require('better-sqlite3');
+  const Database = require('../../library/sql/better-sqlite3');
   const { computeOrder, storedOrder } = require('../../tx/sqlite-v2/orders');
   const { openStore } = require('../../tx/sqlite-v2/store');
   const arrays = (file) => {
@@ -186,9 +190,9 @@ describe('the system order (ix_order, tx/sqlite-v2/orders.js)', () => {
   test('read lazily: no array until used', () => {
     const s1 = openStore(path.join(dir, 'rf2.db'), { unregistered: true });
     try {
-      const stored = storedOrder(s1, s1.behaviour.expansionOrder);
+      const stored = storedOrder(s1);
       expect(stored.loadedBytes()).toBe(0);
-      expect([stored.selfFirst, stored.hasWalk]).toEqual([true, true]);
+      expect(stored.hasWalk).toBe(true);
       const n = stored.rank.length;
       expect(stored.loadedBytes()).toBe(stored.rank.byteLength);
       expect(stored.ids.length).toBe(n);
